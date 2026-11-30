@@ -1184,7 +1184,8 @@ public class MigrationExecution {
                         if (mapping1 == longitude) parameter.setRole("LONGITUDE");
                         if (mapping1 == latitude) parameter.setRole("LATITUDE");
                         parameter.setRequired(bool(mapping1.getRequired()));
-                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()));
+                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()) ||
+                                (mapping1.getProperty() != null && mapping1.getProperty().contains("encodingFormat")));
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
@@ -1297,7 +1298,8 @@ public class MigrationExecution {
                             if(mapping1.getProperty().contains("north")) parameter.setRole("MAX_LAT");
                         }
                         parameter.setRequired(bool(mapping1.getRequired()));
-                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()));
+                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()) ||
+                                (mapping1.getProperty() != null && mapping1.getProperty().contains("encodingFormat")));
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
@@ -1430,7 +1432,8 @@ public class MigrationExecution {
                             if(mapping1.getProperty().contains("north")) parameter.setRole("MAX_LAT");
                         }
                         parameter.setRequired(bool(mapping1.getRequired()));
-                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()));
+                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()) ||
+                                (mapping1.getProperty() != null && mapping1.getProperty().contains("encodingFormat")));
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
@@ -1581,7 +1584,8 @@ public class MigrationExecution {
                             if(mapping1.getProperty().contains("north")) parameter.setRole("MAX_LAT");
                         }
                         parameter.setRequired(bool(mapping1.getRequired()));
-                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()));
+                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()) ||
+                                (mapping1.getProperty() != null && mapping1.getProperty().contains("encodingFormat")));
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
@@ -1726,7 +1730,8 @@ public class MigrationExecution {
                             if(mapping1.getProperty().contains("north")) parameter.setRole("MAX_LAT");
                         }
                         parameter.setRequired(bool(mapping1.getRequired()));
-                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()));
+                        parameter.setReadOnly(bool(mapping1.getReadOnlyValue()) ||
+                                (mapping1.getProperty() != null && mapping1.getProperty().contains("encodingFormat")));
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
