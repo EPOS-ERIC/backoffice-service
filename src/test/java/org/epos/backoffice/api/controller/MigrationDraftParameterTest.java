@@ -12,6 +12,77 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class MigrationDraftParameterTest {
+    private static Mapping mapping(String name, String value, String... choices) {
+        Mapping mapping = new Mapping();
+        mapping.setVariable(name);
+        mapping.setDefaultValue(value);
+        mapping.setParamValue(List.of(choices));
+        return mapping;
+    }
+
+    @Test
+    void migratesWmsTemplateWithMappedServiceAndCompositeBbox() {
+        String source = "https://example.org/ows{?service, version, request, layers}&bbox={minlatitude, minlongitude, maxlatitude, maxlongitude}";
+        List<Mapping> mappings = List.of(mapping("service", "WMS"), mapping("request", "GetMap"),
+                mapping("version", "1.3.0"), mapping("layers", "b", "a", "b"), mapping("minlatitude", "10"));
+        assertEquals("WMS", MigrationExecution.detectOgcType(source, mappings));
+        JsonObject service = MigrationExecution.buildOgcService("WMS", source, mappings);
+        assertEquals("https://example.org/ows?service=WMS&request=GetCapabilities", service.get("capabilities_url").getAsString());
+        assertEquals("b", service.get("default_layer").getAsString());
+        assertEquals(2, service.getAsJsonArray("layers").size());
+        assertEquals(0, service.getAsJsonArray("get_map_parameters").size());
+    }
+
+    @Test
+    void migratesWmtsCapabilitiesAndTileLayer() {
+        String source = "https://example.org/wmts{?service,request,layer,format,tilematrixset}";
+        List<Mapping> mappings = List.of(mapping("service", "WMTS"), mapping("request", "GetCapabilities"),
+                mapping("layer", "namespace:layer"), mapping("tilematrixset", "EPSG:900913"));
+        JsonObject service = MigrationExecution.buildOgcService("WMTS", source, mappings);
+        assertEquals("namespace:layer", service.get("default_layer").getAsString());
+        assertEquals(0, service.getAsJsonArray("get_tile_parameters").size());
+        assertEquals(false, service.getAsJsonArray("layers").get(0).getAsJsonObject().has("default_style"));
+    }
+
+    @Test
+    void migratesWfsFixedFeatureTypeAndPreservesProviderQuery() {
+        String source = "https://example.org/ows{?typeNames, outputFormat}&bbox={minlatitude, minlongitude, maxlatitude, maxlongitude}&service=WFS&version=2.0.0&request=GetFeature&typeNames=ns:features&srsName=EPSG:4326&bbox={minlatitude, minlongitude, maxlatitude, maxlongitude}&tenant=one";
+        List<Mapping> mappings = List.of(mapping("outputFormat", "json", "json", "csv"), mapping("minlatitude", "10"));
+        JsonObject service = MigrationExecution.buildOgcService("WFS", source, mappings);
+        assertEquals("https://example.org/ows?tenant=one", service.get("get_feature_template_url").getAsString());
+        assertEquals("ns:features", service.get("default_feature_type").getAsString());
+        assertEquals("2.0.0", service.get("version").getAsString());
+        assertEquals("json", service.get("default_output_format").getAsString());
+        assertEquals(0, service.getAsJsonArray("parameters").size());
+    }
+
+    @Test
+    void rejectsContradictoryOgcValues() {
+        assertThrows(IllegalArgumentException.class, () -> MigrationExecution.detectOgcType(
+                "https://example.org/ows?service=WMS", List.of(mapping("service", "WFS"))));
+        assertThrows(IllegalArgumentException.class, () -> MigrationExecution.buildOgcService("WFS",
+                "https://example.org/ows?typeName=layer", List.of(mapping("outputFormat", "json"))));
+    }
+
+    @Test
+    void mapsQueryAliasesAndDoesNotExportUnreferencedMappings() {
+        String source = "https://example.org/ows?service=WFS&version=2.0.0&request=GetFeature&typeName=ns:layer&custom={legacyName}";
+        List<Mapping> mappings = List.of(mapping("outputFormat", "json"), mapping("legacyName", "value"), mapping("unused", "ignored"));
+        JsonObject service = MigrationExecution.buildOgcService("WFS", source, mappings);
+        var parameters = service.getAsJsonArray("parameters");
+        assertEquals(1, parameters.size());
+        assertEquals("custom", parameters.get(0).getAsJsonObject().get("name").getAsString());
+        assertEquals("legacyName", parameters.get(0).getAsJsonObject().get("label").getAsString());
+    }
+
+    @Test
+    void rejectsInvalidEndpointsAndRequiredCustomParametersWithoutDefaults() {
+        assertThrows(IllegalArgumentException.class, () -> MigrationExecution.buildOgcService("WMTS", "not-a-url?service=WMTS", List.of(mapping("layer", "a"))));
+        Mapping token = mapping("token", null);
+        token.setRequired("true");
+        assertThrows(IllegalArgumentException.class, () -> MigrationExecution.buildOgcService("WMS",
+                "https://example.org/ows?service=WMS&layers=a{&token}", List.of(token)));
+    }
     @Test
     void buildsCapabilitiesUrlFromLegacyMapTemplate() {
         String legacy = "https://geo.example.org/ows?service=WMS&version=1.3.0&request=GetMap{&layers,width}&bbox={minlat, maxlat}&token=public";
@@ -64,7 +135,7 @@ class MigrationDraftParameterTest {
         }
     }
     @Test
-    void recordsFallbackAndRetainsIncompleteWmsDistributionForReview() {
+    void recordsFallbackAndRejectsIncompleteWmsDistributionForReview() {
         MigrationExecution.beginMigrationDebug();
         JsonObject payload = JsonParser.parseString("""
                 {"metadata":{"distributions":[
@@ -74,15 +145,10 @@ class MigrationDraftParameterTest {
                 """).getAsJsonObject();
         try {
             assertEquals("Name", MigrationExecution.descriptionOrName("", "Name"));
-            MigrationExecution.normalizeDraftParameters(payload);
-            assertEquals(2, payload.getAsJsonObject("metadata").getAsJsonArray("distributions").size());
-            JsonObject retained = payload.getAsJsonObject("metadata").getAsJsonArray("distributions").get(0)
-                    .getAsJsonObject().getAsJsonObject("web_service");
-            assertEquals("HTTP", retained.get("type").getAsString());
-            assertEquals("WMS", retained.getAsJsonObject("_review_original_service").get("type").getAsString());
+            assertThrows(IllegalArgumentException.class, () -> MigrationExecution.normalizeDraftParameters(payload));
             var events = MigrationExecution.endMigrationDebug();
             assertEquals("description_fallback", events.get(0).getAsJsonObject().get("action").getAsString());
-            assertEquals("distribution_retained_for_review", events.get(2).getAsJsonObject().get("action").getAsString());
+            assertEquals("distribution_review_required", events.get(2).getAsJsonObject().get("action").getAsString());
         } finally {
             MigrationExecution.endMigrationDebug();
         }

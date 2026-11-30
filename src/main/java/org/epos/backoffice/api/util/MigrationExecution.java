@@ -30,6 +30,10 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.Set;
+import java.util.LinkedHashSet;
 import java.util.stream.Collectors;
 
 
@@ -224,6 +228,231 @@ public class MigrationExecution {
         return null;
     }
 
+    /** Parses the legacy RFC6570 query extensions before interpreting the literal query. */
+    static final class OgcTemplate {
+        final String base;
+        final Map<String, List<String>> fixed = new LinkedHashMap<>();
+        final Set<String> compositeVariables = new LinkedHashSet<>();
+        final Map<String, String> queryVariables = new LinkedHashMap<>();
+        final List<String> providerQuery = new ArrayList<>();
+
+        OgcTemplate(String template) {
+            if (template == null || template.isBlank()) throw new IllegalArgumentException("Missing OGC template");
+            Matcher expansion = Pattern.compile("\\{[?&]([^{}]*)}").matcher(template);
+            while (expansion.find()) for (String variable : expansion.group(1).split(",")) {
+                String name = variable.trim();
+                if (!name.isEmpty()) queryVariables.put(name.toLowerCase(java.util.Locale.ROOT), name);
+            }
+            String cleaned = expansion.replaceAll("");
+            int hash = cleaned.indexOf('#');
+            if (hash >= 0) cleaned = cleaned.substring(0, hash);
+            int start = cleaned.indexOf('?');
+            int amp = cleaned.indexOf('&');
+            if (start < 0 || (amp >= 0 && amp < start)) start = amp;
+            base = start < 0 ? cleaned : cleaned.substring(0, start);
+            if (start < 0) return;
+            for (String pair : cleaned.substring(start + 1).split("&")) {
+                if (pair.isEmpty()) continue;
+                int equals = pair.indexOf('=');
+                String key = URLDecoder.decode(equals < 0 ? pair : pair.substring(0, equals), StandardCharsets.UTF_8);
+                String value = equals < 0 ? "" : pair.substring(equals + 1);
+                if (value.contains("{") || value.contains("}")) {
+                    Matcher composite = Pattern.compile("^\\{([^{}]+)}$").matcher(value);
+                    if (!composite.matches()) throw new IllegalArgumentException("Unsupported OGC query expression: " + key);
+                    String[] variables = composite.group(1).split(",");
+                    if (variables.length == 1 && !isOgcMapReservedParameter(key, false) && !isOgcMapReservedParameter(key, true) && !isWfsReservedParameter(key)) {
+                        String variable = variables[0].trim().toLowerCase(java.util.Locale.ROOT);
+                        String previous = queryVariables.put(variable, key);
+                        if (previous != null && !previous.equalsIgnoreCase(key)) throw new IllegalArgumentException("Ambiguous OGC query variable: " + variable);
+                    } else {
+                        for (String variable : variables) compositeVariables.add(variable.trim().toLowerCase(java.util.Locale.ROOT));
+                    }
+                    continue;
+                }
+                fixed.computeIfAbsent(key.toUpperCase(java.util.Locale.ROOT), k -> new ArrayList<>())
+                        .add(URLDecoder.decode(value, StandardCharsets.UTF_8));
+                providerQuery.add(pair);
+            }
+        }
+
+        String fixedValue(String... names) {
+            String result = null;
+            for (String name : names) for (String value : fixed.getOrDefault(name.toUpperCase(java.util.Locale.ROOT), List.of())) {
+                if (result != null && !result.equals(value)) throw new IllegalArgumentException("Conflicting fixed values for " + name);
+                result = value;
+            }
+            return result;
+        }
+
+        String endpoint(java.util.function.Predicate<String> remove) {
+            List<String> retained = new ArrayList<>();
+            for (String pair : providerQuery) {
+                String key = URLDecoder.decode(pair.split("=", 2)[0], StandardCharsets.UTF_8);
+                if (!remove.test(key)) retained.add(pair);
+            }
+            return base + (retained.isEmpty() ? "" : "?" + String.join("&", retained));
+        }
+    }
+
+    static String ogcValue(OgcTemplate template, List<Mapping> mappings, String... names) {
+        String fixed = template.fixedValue(names);
+        Mapping mapping = findMapping(mappings, names);
+        String selected = mapping == null ? null : mapping.getDefaultValue();
+        if (selected != null && selected.isBlank()) selected = null;
+        if (fixed != null && selected != null && !fixed.equalsIgnoreCase(selected.trim()))
+            throw new IllegalArgumentException("Conflicting template and mapping values: " + String.join(",", names));
+        return fixed != null ? fixed : selected == null ? null : selected.trim();
+    }
+
+    static String detectOgcType(String template, List<Mapping> mappings) {
+        if (template == null || template.isBlank()) return null;
+        if (findMapping(mappings, "service") == null
+                && !Pattern.compile("(?i)(?:[?&])service=").matcher(template).find()) return null;
+        OgcTemplate parsed = new OgcTemplate(template);
+        String service = ogcValue(parsed, mappings, "service");
+        if (service != null) {
+            String upper = service.toUpperCase(java.util.Locale.ROOT);
+            if (List.of("WMS", "WMTS", "WFS").contains(upper)) return upper;
+        }
+        return null;
+    }
+
+    static List<String> ogcChoices(OgcTemplate template, List<Mapping> mappings, String field, String... names) {
+        Mapping mapping = findMapping(mappings, names);
+        String fixed = template.fixedValue(names);
+        if (mapping == null) {
+            if (fixed == null || fixed.isBlank()) throw new IllegalArgumentException("Missing " + field);
+            return List.of(fixed);
+        }
+        List<String> choices = mappingChoices(mapping, field);
+        if (fixed != null && !choices.contains(fixed)) throw new IllegalArgumentException("Conflicting fixed value for " + field);
+        return choices;
+    }
+
+    static String ogcDefault(OgcTemplate template, List<Mapping> mappings, List<String> choices, String field, String... names) {
+        String value = ogcValue(template, mappings, names);
+        if (value == null && choices.size() == 1) value = choices.get(0);
+        if (value == null || !choices.contains(value)) throw new IllegalArgumentException("Missing or invalid default: " + field);
+        return value;
+    }
+
+    static JsonObject buildOgcService(String type, String source, List<Mapping> mappings) {
+        OgcTemplate template = new OgcTemplate(source);
+        String uriBase = template.base.replaceAll("\\{[A-Za-z0-9_.%-]+}", "placeholder");
+        URI endpoint = URI.create(uriBase);
+        if (endpoint.getHost() == null || !("http".equals(endpoint.getScheme()) || "https".equals(endpoint.getScheme())))
+            throw new IllegalArgumentException("OGC endpoint must be an absolute HTTP(S) URL");
+        if (!"WFS".equals(type) && template.base.contains("{"))
+            throw new IllegalArgumentException("WMS/WMTS capabilities URL cannot contain path variables");
+        if ("WFS".equals(type)) {
+            OgcWebServiceDraft.Wfs service = new OgcWebServiceDraft.Wfs();
+            String url = template.endpoint(name -> List.of("SERVICE", "REQUEST", "VERSION", "TYPENAME", "TYPENAMES", "OUTPUTFORMAT", "MAXFEATURES", "COUNT", "BBOX", "SRSNAME").contains(name.toUpperCase(java.util.Locale.ROOT)));
+            if (template.fixedValue("srsname") != null || !template.compositeVariables.isEmpty())
+                recordMigrationChange("wfs_spatial_request_review", "WFS spatial defaults and axis order require operational review");
+            service.getFeatureTemplateUrl = url;
+            String version = ogcValue(template, mappings, "version");
+            if (version == null || !List.of("1.1.0", "2.0.0").contains(version)) throw new IllegalArgumentException("Missing or unsupported WFS version");
+            service.version = version;
+            List<String> types = ogcChoices(template, mappings, "feature_types", "typename", "typenames");
+            service.featureTypes = types;
+            service.defaultFeatureType = ogcDefault(template, mappings, types, "feature_types", "typename", "typenames");
+            List<String> formats = ogcChoices(template, mappings, "output_formats", "outputformat");
+            service.outputFormats = formats;
+            service.defaultOutputFormat = ogcDefault(template, mappings, formats, "output_formats", "outputformat");
+            Mapping limit = findMapping(mappings, "count", "maxfeatures");
+            String limitValue = ogcValue(template, mappings, "count", "maxfeatures");
+            if (limitValue != null) {
+                long n = Long.parseLong(limitValue);
+                if (n <= 0) throw new IllegalArgumentException("WFS result limit must be positive");
+                service.resultLimit = n;
+            }
+            service.resultLimitEditable = limit != null && !bool(limit.getReadOnlyValue());
+            service.parameters = ogcCustomParameters(template, mappings, type);
+            return gson.toJsonTree(service).getAsJsonObject();
+        } else {
+            if (!"WMS".equals(type) && !"WMTS".equals(type)) throw new IllegalArgumentException("Unsupported OGC service type: " + type);
+            String url = template.endpoint(name -> isOgcMapReservedParameter(name, "WMTS".equals(type)) && !name.equalsIgnoreCase("version"));
+            String capabilitiesUrl = url + (url.contains("?") ? "&" : "?") + "service=" + type + "&request=GetCapabilities";
+            String[] layerNames = "WMS".equals(type) ? new String[]{"layers", "layer"} : new String[]{"layer"};
+            List<String> layers = ogcChoices(template, mappings, "layers", layerNames);
+            String defaultLayer = ogcDefault(template, mappings, layers, "layers", layerNames);
+            if ("WMS".equals(type) && layers.stream().anyMatch(name -> name.contains(",")))
+                throw new IllegalArgumentException("WMS layer combinations require manual review");
+            Mapping style = findMapping(mappings, "WMS".equals(type) ? "styles" : "style", "style");
+            String fixedStyle = template.fixedValue("WMS".equals(type) ? "styles" : "style");
+            if (fixedStyle != null && fixedStyle.isBlank()) fixedStyle = null;
+            List<OgcWebServiceDraft.Layer> configured = new ArrayList<>();
+            for (String name : layers) {
+                OgcWebServiceDraft.Layer layer = new OgcWebServiceDraft.Layer();
+                layer.name = name;
+                if (style != null && layers.size() == 1) {
+                    List<String> styles = mappingChoices(style, "styles");
+                    layer.styles = styles;
+                    layer.defaultStyle = mappingDefault(style, styles, "styles");
+                } else if (fixedStyle != null && layers.size() == 1) {
+                    layer.styles = List.of(fixedStyle);
+                    layer.defaultStyle = fixedStyle;
+                } else if ("WMS".equals(type)) {
+                    layer.styles = List.of("");
+                    layer.defaultStyle = "";
+                }
+                configured.add(layer);
+            }
+            if (style != null && layers.size() > 1) recordMigrationChange("styles_ambiguous_default", "Layer/style association requires review");
+            if ("WMS".equals(type)) {
+                OgcWebServiceDraft.Wms service = new OgcWebServiceDraft.Wms();
+                service.capabilitiesUrl = capabilitiesUrl;
+                service.defaultLayer = defaultLayer;
+                service.layers = configured;
+                Mapping transparency = findMapping(mappings, "transparent");
+                service.transparencyEditable = transparency != null && !bool(transparency.getReadOnlyValue());
+                service.defaultTransparency = bool(ogcValue(template, mappings, "transparent"));
+                service.getMapParameters = ogcCustomParameters(template, mappings, type);
+                return gson.toJsonTree(service).getAsJsonObject();
+            }
+            OgcWebServiceDraft.Wmts service = new OgcWebServiceDraft.Wmts();
+            service.capabilitiesUrl = capabilitiesUrl;
+            service.defaultLayer = defaultLayer;
+            service.layers = configured;
+            service.getTileParameters = ogcCustomParameters(template, mappings, type);
+            return gson.toJsonTree(service).getAsJsonObject();
+        }
+    }
+
+    private static JsonArray ogcCustomParameters(OgcTemplate template, List<Mapping> mappings, String type) {
+        JsonArray result = new JsonArray();
+        for (Mapping mapping : mappings) {
+            String name = mapping.getVariable();
+            if (name == null || name.isBlank() || template.compositeVariables.contains(name.toLowerCase(java.util.Locale.ROOT))) continue;
+            if ("WFS".equals(type) ? isWfsReservedParameter(name) : isOgcMapReservedParameter(name, "WMTS".equals(type))) continue;
+            boolean path = isPathParameter(template.base, name);
+            String queryName = template.queryVariables.get(name.toLowerCase(java.util.Locale.ROOT));
+            if (!path && queryName == null) {
+                recordMigrationChange("ogc_unused_mapping", "OGC mapping is not referenced by the template: " + name);
+                continue;
+            }
+            if (path && !"WFS".equals(type)) throw new IllegalArgumentException("WMS/WMTS capabilities URL cannot contain path variables: " + name);
+            if (queryName != null && ("WFS".equals(type) ? isWfsReservedParameter(queryName) : isOgcMapReservedParameter(queryName, "WMTS".equals(type)))) continue;
+            HTTPDatasetExport.Parameter parameter = new HTTPDatasetExport.Parameter();
+            parameter.setName(path ? name : queryName);
+            parameter.setLabel(mapping.getLabel() == null || mapping.getLabel().isBlank() ? name : mapping.getLabel());
+            parameter.setKind("STRING");
+            parameter.setPosition(result.size());
+            parameter.setLocation(path ? "PATH" : "QUERY");
+            parameter.setRequired(bool(mapping.getRequired()));
+            parameter.setReadOnly(bool(mapping.getReadOnlyValue()));
+            boolean multiple = bool(mapping.getMultipleValues());
+            parameter.setMultipleValues(multiple);
+            parameter.setExplode(multiple);
+            if (mapping.getDefaultValue() != null && !mapping.getDefaultValue().isBlank()) parameter.setDefaultValues(List.of(mapping.getDefaultValue()));
+            else if (bool(mapping.getRequired()) || path) throw new IllegalArgumentException("Required OGC parameter has no default: " + name);
+            if (mapping.getParamValue() != null && !mapping.getParamValue().isEmpty()) parameter.setEnumValues(new ArrayList<>(mapping.getParamValue()));
+            if (mapping.getValuePattern() != null && !mapping.getValuePattern().isBlank()) parameter.setPattern(mapping.getValuePattern());
+            result.add(gson.toJsonTree(parameter));
+        }
+        return result;
+    }
+
     private static Mapping uniqueMapping(List<Mapping> mappings, String... names) {
         Mapping found = null;
         for (Mapping mapping : mappings) {
@@ -307,8 +536,8 @@ public class MigrationExecution {
             } catch (IllegalArgumentException e) {
                 String kind = service.has("type") ? service.get("type").getAsString() : "";
                 if (!List.of("WMS", "WMTS", "WFS").contains(kind)) throw e;
-                retainLegacyGeographicDistribution(service, kind, e);
-                retained.add(distribution);
+                recordMigrationChange("distribution_review_required", kind + " distribution requires manual completion: " + e.getMessage());
+                throw new IllegalArgumentException(kind + " distribution requires manual completion: " + e.getMessage(), e);
             }
         }
         metadata.add("distributions", retained);
@@ -647,6 +876,23 @@ public class MigrationExecution {
         List<String> visibleOn;
     }
 
+    private static JsonObject geographicService(ResolvedDistribution rd, String type) {
+        JsonObject service;
+        try {
+            service = buildOgcService(type, rd.operation.getTemplate(), rd.mappings);
+        } catch (IllegalArgumentException e) {
+            String detail = type + " distribution " + rd.distribution.getInstanceId() + " requires review: " + e.getMessage();
+            recordMigrationChange("distribution_review_required", detail);
+            throw new IllegalArgumentException(detail, e);
+        }
+        if (!rd.webServiceContactEmails.isEmpty()) service.add("contact_points", gson.toJsonTree(rd.webServiceContactEmails));
+        if (rd.providerName != null) service.addProperty("provider", rd.providerName);
+        if (rd.documentationUri != null) service.addProperty("documentation_uri", rd.documentationUri);
+        if (rd.visibleOn != null) service.add("visible_on", gson.toJsonTree(rd.visibleOn));
+        recordMigrationChange("distribution_type_selected", "Selected " + type + " for distribution " + rd.distribution.getInstanceId());
+        return service;
+    }
+
     private static List<ResolvedDistribution> resolveDistributions(DataProduct dataProduct) {
         List<ResolvedDistribution> out = new ArrayList<>();
         for (LinkedEntity le : safe(dataProduct.getDistribution())) {
@@ -669,12 +915,24 @@ public class MigrationExecution {
                 }
             }
 
-            rd.operation = resolve(first(distribution.getSupportedOperation()), Operation.class);
+            for (LinkedEntity operationRef : safe(distribution.getSupportedOperation())) {
+                Operation candidate = resolve(operationRef, Operation.class);
+                if (candidate == null) continue;
+                List<Mapping> candidateMappings = new ArrayList<>();
+                for (LinkedEntity mappingRef : safe(candidate.getMapping())) {
+                    Mapping mapping = resolve(mappingRef, Mapping.class);
+                    if (mapping != null) candidateMappings.add(mapping);
+                }
+                String candidateType = detectOgcType(candidate.getTemplate(), candidateMappings);
+                if (rd.operation == null || (candidateType != null && detectOgcType(rd.operation.getTemplate(), rd.mappings) == null)) {
+                    rd.operation = candidate;
+                    rd.mappings = candidateMappings;
+                } else if (candidateType != null) {
+                    throw new IllegalArgumentException("Multiple geographic operations require review for distribution " + distribution.getInstanceId());
+                }
+            }
             if (rd.operation != null) {
-                for (LinkedEntity mappingLe : safe(rd.operation.getMapping())) {
-                    Mapping mapping = resolve(mappingLe, Mapping.class);
-                    if (mapping == null) continue;
-                    rd.mappings.add(mapping);
+                for (Mapping mapping : rd.mappings) {
                     for (String val : safe(mapping.getParamValue())) {
                         if (val == null) continue;
                         if (val.contains("covjson") || val.contains("cov+json")) rd.visibleOn = List.of("GRAPH", "MAP");
@@ -769,7 +1027,7 @@ public class MigrationExecution {
                 DataProduct.class);
         if (dataProduct == null) return item;
 
-        String type = detectDatasetType(dataProduct);
+        String type = dataProduct.getKeywords() != null && dataProduct.getKeywords().contains("pointclick") ? "DYNAMIC" : "HTTP";
         recordMigrationChange("dataset_type_selected", "Selected export type " + type);
 
         // Data shared by all types, already resolved and validated
@@ -814,7 +1072,7 @@ public class MigrationExecution {
             metadata.setTitle(first(dataProduct.getTitle()));
             metadata.setUpdated(timestamp(dataProduct.getModified()));
 
-            List<DynamicDatasetExport.Distribution> distributions = new ArrayList<>();
+            JsonArray distributions = new JsonArray();
             for (ResolvedDistribution rd : resolvedDistributions) {
                 Distribution distribution = rd.distribution;
                 DynamicDatasetExport.Distribution dd = new DynamicDatasetExport.Distribution();
@@ -831,6 +1089,13 @@ public class MigrationExecution {
                     dd.setDownloadableFile(downloadableFile);
                 }
 
+                String geographicType = rd.operation == null ? null : detectOgcType(rd.operation.getTemplate(), rd.mappings);
+                if ("WEB_SERVICE".equals(dd.getType()) && geographicType != null) {
+                    JsonObject exported = gson.toJsonTree(dd).getAsJsonObject();
+                    exported.add("web_service", geographicService(rd, geographicType));
+                    distributions.add(exported);
+                    continue;
+                }
                 if ("WEB_SERVICE".equals(dd.getType())) {
                     DynamicDatasetExport.WebService webService1 = new DynamicDatasetExport.WebService();
                     webService1.setContactPoints(rd.webServiceContactEmails);
@@ -887,12 +1152,12 @@ public class MigrationExecution {
                     webService1.setParameters(parameters);
                     dd.setWebService(webService1);
                 }
-                distributions.add(dd);
+                distributions.add(gson.toJsonTree(dd));
             }
-            metadata.setDistributions(distributions);
 
             dynamicDatasetExport.setMetadata(metadata);
             item = gson.toJsonTree(dynamicDatasetExport).getAsJsonObject();
+            item.getAsJsonObject("metadata").add("distributions", distributions);
         }
 
         if ("HTTP".equals(type)) {
@@ -927,7 +1192,7 @@ public class MigrationExecution {
             metadata.setTitle(first(dataProduct.getTitle()));
             metadata.setUpdated(timestamp(dataProduct.getModified()));
 
-            List<HTTPDatasetExport.Distribution> distributions = new ArrayList<>();
+            JsonArray distributions = new JsonArray();
             for (ResolvedDistribution rd : resolvedDistributions) {
                 Distribution distribution = rd.distribution;
                 HTTPDatasetExport.Distribution dd = new HTTPDatasetExport.Distribution();
@@ -944,6 +1209,13 @@ public class MigrationExecution {
                     dd.setDownloadableFile(downloadableFile);
                 }
 
+                String geographicType = rd.operation == null ? null : detectOgcType(rd.operation.getTemplate(), rd.mappings);
+                if ("WEB_SERVICE".equals(dd.getType()) && geographicType != null) {
+                    JsonObject exported = gson.toJsonTree(dd).getAsJsonObject();
+                    exported.add("web_service", geographicService(rd, geographicType));
+                    distributions.add(exported);
+                    continue;
+                }
                 if ("WEB_SERVICE".equals(dd.getType())) {
                     HTTPDatasetExport.WebService webService1 = new HTTPDatasetExport.WebService();
                     webService1.setContactPoints(rd.webServiceContactEmails);
@@ -993,12 +1265,12 @@ public class MigrationExecution {
                     webService1.setParameters(parameters);
                     dd.setWebService(webService1);
                 }
-                distributions.add(dd);
+                distributions.add(gson.toJsonTree(dd));
             }
-            metadata.setDistributions(distributions);
 
             httpDatasetExport.setMetadata(metadata);
             item = gson.toJsonTree(httpDatasetExport).getAsJsonObject();
+            item.getAsJsonObject("metadata").add("distributions", distributions);
         }
 
         if ("WMS".equals(type)) {

@@ -474,15 +474,10 @@ public class WMTSDatasetExport implements Serializable {
         @SerializedName("name")
         private String name;
 
-        /**
-         * Nel WMS è una stringa, nel WMTS è un oggetto di struttura non nota.
-         * Con Object, Jackson produce una String nel primo caso e una Map nel secondo.
-         */
         @JsonProperty("default_style")
         @SerializedName("default_style")
-        private Object defaultStyle;
+        private String defaultStyle;
 
-        /** Struttura degli elementi non nota: String o Map, come per defaultStyle. */
         @JsonProperty("styles")
         @SerializedName("styles")
         private List<String> styles;
@@ -496,8 +491,8 @@ public class WMTSDatasetExport implements Serializable {
         public String getName() { return name; }
         public void setName(String name) { this.name = name; }
 
-        public Object getDefaultStyle() { return defaultStyle; }
-        public void setDefaultStyle(Object defaultStyle) { this.defaultStyle = defaultStyle; }
+        public String getDefaultStyle() { return defaultStyle; }
+        public void setDefaultStyle(String defaultStyle) { this.defaultStyle = defaultStyle; }
 
         public List<String> getStyles() { return styles; }
         public void setStyles(List<String> styles) { this.styles = styles; }
