@@ -9,12 +9,12 @@ Send only `payload` to the Gateway. The debug events describe detected changes a
 omitted distributions. An invalid export returns HTTP 500 with `payload: null` and
 the error and events in `debug`. The list endpoint retains its array response.
 
-When a WMS, WMTS, or WFS distribution cannot be converted from the available
-metadata, the exporter retains it for manual completion with a generic HTTP
-configuration when possible, and records the reason. The preliminary payload may
-use `_review_original_service` to preserve the original geographic configuration;
-this object is review metadata and must not be used as a final WMS/WMTS/WFS
-configuration. Review all such debug events before publishing.
+When an OGC distribution cannot be converted from the available metadata, the
+export fails with a review event rather than inventing a configuration. WFS 2.0.x
+patch versions are mapped to 2.0.0, and missing versions default to 2.0.0; both
+cases are recorded for provider compatibility review. Complex CQL_FILTER
+expressions that cannot be represented in the target are omitted from the draft
+and recorded as `ogc_filter_review`; reconstruct and verify them before use.
 
 ## Concept
 We want to improve how the TCSs manage and edit the metadata they produced for the EPOS data portal. At the moment they are used to put all the metadata into the ttl file which are after ingest into the system throught the ingestor-service. They need to operate on these data in a more flexible way. 

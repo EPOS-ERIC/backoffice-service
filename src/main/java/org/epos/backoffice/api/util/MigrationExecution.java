@@ -258,7 +258,11 @@ public class MigrationExecution {
                 String value = equals < 0 ? "" : pair.substring(equals + 1);
                 if (value.contains("{") || value.contains("}")) {
                     Matcher composite = Pattern.compile("^\\{([^{}]+)}$").matcher(value);
-                    if (!composite.matches()) throw new IllegalArgumentException("Unsupported OGC query expression: " + key);
+                    if (!composite.matches()) {
+                        if (!key.equalsIgnoreCase("CQL_FILTER")) throw new IllegalArgumentException("Unsupported OGC query expression: " + key);
+                        recordMigrationChange("ogc_filter_review", "CQL_FILTER expression omitted from the draft and requires manual reconstruction: " + value);
+                        continue;
+                    }
                     String[] variables = composite.group(1).split(",");
                     if (variables.length == 1 && !isOgcMapReservedParameter(key, false) && !isOgcMapReservedParameter(key, true) && !isWfsReservedParameter(key)) {
                         String variable = variables[0].trim().toLowerCase(java.util.Locale.ROOT);
@@ -354,6 +358,10 @@ public class MigrationExecution {
             if (version == null || version.isBlank()) {
                 version = "2.0.0";
                 recordMigrationChange("wfs_version_defaulted", "WFS version absent in source; assumed 2.0.0 and requires provider verification");
+            } else if (version.matches("2\\.0\\.[0-9]+") && !"2.0.0".equals(version)) {
+                String sourceVersion = version;
+                version = "2.0.0";
+                recordMigrationChange("wfs_version_normalized", "WFS version " + sourceVersion + " mapped to 2.0.0; verify provider compatibility");
             } else if (!List.of("1.1.0", "2.0.0").contains(version)) {
                 throw new IllegalArgumentException("Unsupported WFS version: " + version);
             }

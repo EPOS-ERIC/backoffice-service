@@ -94,6 +94,52 @@ class MigrationDraftParameterTest {
     }
 
     @Test
+    void normalizesWfsPatchVersionAndRecordsReview() {
+        MigrationExecution.beginMigrationDebug();
+        try {
+            JsonObject service = MigrationExecution.buildOgcService("WFS",
+                    "https://example.org/ows?service=WFS&version=2.0.2&typeName=ns:layer", List.of(mapping("outputFormat", "json")));
+            assertEquals("2.0.0", service.get("version").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("wfs_version_normalized")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
+    }
+
+    @Test
+    void resolvesGeologicalBoreholeCategoryWfsConfiguration() {
+        String source = "https://data.geoscience.earth/api/wxsBorehole{?service, request, typenames, version, outputFormat}&bbox={minlatitude,minlongitude,maxlatitude,maxlongitude}";
+        JsonObject service = MigrationExecution.buildOgcService("WFS", source, List.of(
+                mapping("service", "WFS"), mapping("request", "GetFeature"),
+                mapping("version", "2.0.2"), mapping("typenames", "epos-gsmlp:BoreholeView"),
+                mapping("outputFormat", "json", "json")));
+        assertEquals("2.0.0", service.get("version").getAsString());
+        assertEquals("epos-gsmlp:BoreholeView", service.get("default_feature_type").getAsString());
+        assertEquals("https://data.geoscience.earth/api/wxsBorehole", service.get("get_feature_template_url").getAsString());
+    }
+
+    @Test
+    void importsGeologicalWfsWithComplexCqlMarkedForReview() {
+        String source = "https://data.geoscience.earth/api/wfsGeologicUnit{?service,request,typenames,version,outputFormat}&CQL_FILTER=bbox({geometry_name},{minlongitude, minlatitude, maxlongitude, maxlatitude}){%20AND%20source}";
+        MigrationExecution.beginMigrationDebug();
+        try {
+            JsonObject service = MigrationExecution.buildOgcService("WFS", source, List.of(
+                    mapping("service", "WFS"), mapping("request", "GetFeature"),
+                    mapping("version", "2.0.2"), mapping("typenames", "epos-gsmlp:GeologicUnitView"),
+                    mapping("outputFormat", "json", "json"), mapping("geometry_name", "shape")));
+            assertEquals("2.0.0", service.get("version").getAsString());
+            assertEquals("https://data.geoscience.earth/api/wfsGeologicUnit", service.get("get_feature_template_url").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("ogc_filter_review")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
+    }
+
+    @Test
     void mapsQueryAliasesAndDoesNotExportUnreferencedMappings() {
         String source = "https://example.org/ows?service=WFS&version=2.0.0&request=GetFeature&typeName=ns:layer&custom={legacyName}";
         List<Mapping> mappings = List.of(mapping("outputFormat", "json"), mapping("legacyName", "value"), mapping("unused", "ignored"));
