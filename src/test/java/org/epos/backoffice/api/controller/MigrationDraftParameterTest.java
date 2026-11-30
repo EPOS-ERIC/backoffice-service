@@ -12,6 +12,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class MigrationDraftParameterTest {
+    @Test
+    void combinesVisibilityFromCaseInsensitiveFormatsAndGeographicServiceType() {
+        Mapping formats = new Mapping();
+        formats.setParamValue(List.of("application/EPOS.GEO+JSON", "APPLICATION/COVJSON"));
+        assertEquals(List.of("MAP", "TABLE", "GRAPH"), MigrationExecution.visibleOn(List.of(formats), null));
+        for (String type : List.of("WMS", "wmts", "WFS")) {
+            assertEquals(List.of("MAP", "TABLE"), MigrationExecution.visibleOn(List.of(), type));
+            assertEquals(List.of("MAP", "TABLE", "GRAPH"), MigrationExecution.visibleOn(List.of(formats), type));
+        }
+        formats.setParamValue(List.of());
+        formats.setDefaultValue("application/GeoJSON");
+        assertEquals(List.of("MAP", "TABLE"), MigrationExecution.visibleOn(List.of(formats), null));
+        assertEquals(null, MigrationExecution.visibleOn(List.of(), null));
+    }
     private static Mapping mapping(String name, String value, String... choices) {
         Mapping mapping = new Mapping();
         mapping.setVariable(name);
@@ -61,7 +75,22 @@ class MigrationDraftParameterTest {
         assertThrows(IllegalArgumentException.class, () -> MigrationExecution.detectOgcType(
                 "https://example.org/ows?service=WMS", List.of(mapping("service", "WFS"))));
         assertThrows(IllegalArgumentException.class, () -> MigrationExecution.buildOgcService("WFS",
-                "https://example.org/ows?typeName=layer", List.of(mapping("outputFormat", "json"))));
+                "https://example.org/ows?typeName=layer&version=1.3.0", List.of(mapping("outputFormat", "json"))));
+    }
+
+    @Test
+    void assumesWfsTwoOnlyWhenSourceVersionIsMissing() {
+        MigrationExecution.beginMigrationDebug();
+        try {
+            JsonObject service = MigrationExecution.buildOgcService("WFS",
+                    "https://example.org/ows?service=WFS&typeName=ns:layer", List.of(mapping("outputFormat", "json")));
+            assertEquals("2.0.0", service.get("version").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("wfs_version_defaulted")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
     }
 
     @Test

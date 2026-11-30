@@ -351,7 +351,12 @@ public class MigrationExecution {
                 recordMigrationChange("wfs_spatial_request_review", "WFS spatial defaults and axis order require operational review");
             service.getFeatureTemplateUrl = url;
             String version = ogcValue(template, mappings, "version");
-            if (version == null || !List.of("1.1.0", "2.0.0").contains(version)) throw new IllegalArgumentException("Missing or unsupported WFS version");
+            if (version == null || version.isBlank()) {
+                version = "2.0.0";
+                recordMigrationChange("wfs_version_defaulted", "WFS version absent in source; assumed 2.0.0 and requires provider verification");
+            } else if (!List.of("1.1.0", "2.0.0").contains(version)) {
+                throw new IllegalArgumentException("Unsupported WFS version: " + version);
+            }
             service.version = version;
             List<String> types = ogcChoices(template, mappings, "feature_types", "typename", "typenames");
             service.featureTypes = types;
@@ -888,7 +893,7 @@ public class MigrationExecution {
         if (!rd.webServiceContactEmails.isEmpty()) service.add("contact_points", gson.toJsonTree(rd.webServiceContactEmails));
         if (rd.providerName != null) service.addProperty("provider", rd.providerName);
         if (rd.documentationUri != null) service.addProperty("documentation_uri", rd.documentationUri);
-        if (rd.visibleOn != null) service.add("visible_on", gson.toJsonTree(rd.visibleOn));
+        service.add("visible_on", gson.toJsonTree(visibleOn(rd.mappings, type)));
         recordMigrationChange("distribution_type_selected", "Selected " + type + " for distribution " + rd.distribution.getInstanceId());
         return service;
     }
@@ -931,18 +936,40 @@ public class MigrationExecution {
                     throw new IllegalArgumentException("Multiple geographic operations require review for distribution " + distribution.getInstanceId());
                 }
             }
-            if (rd.operation != null) {
-                for (Mapping mapping : rd.mappings) {
-                    for (String val : safe(mapping.getParamValue())) {
-                        if (val == null) continue;
-                        if (val.contains("covjson") || val.contains("cov+json")) rd.visibleOn = List.of("GRAPH", "MAP");
-                        if (val.contains("geojson") || val.contains("geo+json")) rd.visibleOn = List.of("TABLE", "MAP");
-                    }
-                }
-            }
+            rd.visibleOn = visibleOn(rd.mappings, null);
             out.add(rd);
         }
         return out;
+    }
+
+    static List<String> visibleOn(List<Mapping> mappings, String serviceType) {
+        boolean geographic = serviceType != null && List.of("WMS", "WMTS", "WFS")
+                .contains(serviceType.toUpperCase(java.util.Locale.ROOT));
+        boolean graph = false;
+        boolean table = geographic;
+        boolean map = geographic;
+        for (Mapping mapping : safe(mappings)) {
+            if (mapping == null) continue;
+            List<String> values = new ArrayList<>(safe(mapping.getParamValue()));
+            values.add(mapping.getDefaultValue());
+            for (String value : values) {
+                if (value == null) continue;
+                String normalized = value.toLowerCase(java.util.Locale.ROOT);
+                if (normalized.contains("covjson") || normalized.contains("cov+json")) {
+                    graph = true;
+                    map = true;
+                }
+                if (normalized.contains("geojson") || normalized.contains("geo+json")) {
+                    table = true;
+                    map = true;
+                }
+            }
+        }
+        List<String> result = new ArrayList<>();
+        if (map) result.add("MAP");
+        if (table) result.add("TABLE");
+        if (graph) result.add("GRAPH");
+        return result.isEmpty() ? null : result;
     }
 
     private static String detectDatasetType(DataProduct dataProduct) {
