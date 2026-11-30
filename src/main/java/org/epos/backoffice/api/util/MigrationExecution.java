@@ -860,7 +860,9 @@ public class MigrationExecution {
         List<Identifier> out = new ArrayList<>();
         for (LinkedEntity le : safe(refs)) {
             Identifier identifier = resolve(le, Identifier.class);
-            if (identifier != null) out.add(identifier);
+            if (identifier != null && (identifier.getType() == null || !"DDSS-ID".equalsIgnoreCase(identifier.getType().trim()))) {
+                out.add(identifier);
+            }
         }
         return out;
     }
