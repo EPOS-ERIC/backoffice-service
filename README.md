@@ -12,9 +12,10 @@ the error and events in `debug`. The list endpoint retains its array response.
 When an OGC distribution cannot be converted from the available metadata, the
 export fails with a review event rather than inventing a configuration. WFS 2.0.x
 patch versions are mapped to 2.0.0, and missing versions default to 2.0.0; both
-cases are recorded for provider compatibility review. Complex CQL_FILTER
-expressions that cannot be represented in the target are omitted from the draft
-and recorded as `ogc_filter_review`; reconstruct and verify them before use.
+cases are recorded for provider compatibility review. Complex `FILTER` and
+`CQL_FILTER` expressions that cannot be represented in the target are omitted
+from the draft and recorded as `ogc_filter_review`; reconstruct and verify them
+before use. WMS and WMTS style mappings without values use the provider default.
 
 ## Concept
 We want to improve how the TCSs manage and edit the metadata they produced for the EPOS data portal. At the moment they are used to put all the metadata into the ttl file which are after ingest into the system throught the ingestor-service. They need to operate on these data in a more flexible way. 

@@ -13,6 +13,43 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class MigrationDraftParameterTest {
     @Test
+    void usesProviderDefaultForEmptyWmsAndWmtsStyleMappings() {
+        MigrationExecution.beginMigrationDebug();
+        try {
+            JsonObject wms = MigrationExecution.buildOgcService("WMS",
+                    "https://example.org/ows?service=WMS&layers=layer", List.of(mapping("styles", null, "")));
+            JsonObject wmsLayer = wms.getAsJsonArray("layers").get(0).getAsJsonObject();
+            assertEquals("", wmsLayer.get("default_style").getAsString());
+            assertEquals("", wmsLayer.getAsJsonArray("styles").get(0).getAsString());
+            JsonObject wmts = MigrationExecution.buildOgcService("WMTS",
+                    "https://example.org/ows?service=WMTS&layer=layer", List.of(mapping("style", null, "")));
+            JsonObject wmtsLayer = wmts.getAsJsonArray("layers").get(0).getAsJsonObject();
+            assertEquals(false, wmtsLayer.has("default_style"));
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(2, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .filter(event -> event.getAsJsonObject().get("action").getAsString().equals("ogc_style_defaulted")).count());
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
+    }
+
+    @Test
+    void omitsComplexFilterAndRecordsOriginalForReview() {
+        MigrationExecution.beginMigrationDebug();
+        try {
+            JsonObject wfs = MigrationExecution.buildOgcService("WFS",
+                    "https://example.org/ows?service=WFS&version=2.0.0&typeName=layer&filter=bbox({minx},{maxx})&tenant=one",
+                    List.of(mapping("outputFormat", "json")));
+            assertEquals("https://example.org/ows?tenant=one", wfs.get("get_feature_template_url").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("ogc_filter_review")
+                            && event.getAsJsonObject().get("detail").getAsString().contains("bbox({minx},{maxx})")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
+    }
+    @Test
     void combinesVisibilityFromCaseInsensitiveFormatsAndGeographicServiceType() {
         Mapping formats = new Mapping();
         formats.setParamValue(List.of("application/EPOS.GEO+JSON", "APPLICATION/COVJSON"));

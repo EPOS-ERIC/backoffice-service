@@ -259,8 +259,8 @@ public class MigrationExecution {
                 if (value.contains("{") || value.contains("}")) {
                     Matcher composite = Pattern.compile("^\\{([^{}]+)}$").matcher(value);
                     if (!composite.matches()) {
-                        if (!key.equalsIgnoreCase("CQL_FILTER")) throw new IllegalArgumentException("Unsupported OGC query expression: " + key);
-                        recordMigrationChange("ogc_filter_review", "CQL_FILTER expression omitted from the draft and requires manual reconstruction: " + value);
+                        if (!key.equalsIgnoreCase("CQL_FILTER") && !key.equalsIgnoreCase("FILTER")) throw new IllegalArgumentException("Unsupported OGC query expression: " + key);
+                        recordMigrationChange("ogc_filter_review", key + " expression omitted from the draft and requires manual reconstruction: " + value);
                         continue;
                     }
                     String[] variables = composite.group(1).split(",");
@@ -270,6 +270,9 @@ public class MigrationExecution {
                         if (previous != null && !previous.equalsIgnoreCase(key)) throw new IllegalArgumentException("Ambiguous OGC query variable: " + variable);
                     } else {
                         for (String variable : variables) compositeVariables.add(variable.trim().toLowerCase(java.util.Locale.ROOT));
+                        if (key.equalsIgnoreCase("FILTER") || key.equalsIgnoreCase("CQL_FILTER")) {
+                            recordMigrationChange("ogc_filter_review", key + " expression omitted from the draft and requires manual reconstruction: " + value);
+                        }
                     }
                     continue;
                 }
@@ -394,6 +397,11 @@ public class MigrationExecution {
             Mapping style = findMapping(mappings, "WMS".equals(type) ? "styles" : "style", "style");
             String fixedStyle = template.fixedValue("WMS".equals(type) ? "styles" : "style");
             if (fixedStyle != null && fixedStyle.isBlank()) fixedStyle = null;
+            if (style != null && (style.getDefaultValue() == null || style.getDefaultValue().isBlank())
+                    && safe(style.getParamValue()).stream().noneMatch(value -> value != null && !value.isBlank())) {
+                recordMigrationChange("ogc_style_defaulted", type + " style mapping has no values; using provider default");
+                style = null;
+            }
             List<OgcWebServiceDraft.Layer> configured = new ArrayList<>();
             for (String name : layers) {
                 OgcWebServiceDraft.Layer layer = new OgcWebServiceDraft.Layer();

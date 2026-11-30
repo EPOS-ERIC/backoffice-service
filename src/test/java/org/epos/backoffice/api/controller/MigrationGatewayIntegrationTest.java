@@ -62,12 +62,12 @@ class MigrationGatewayIntegrationTest {
         JsonArray distributions = new JsonArray();
         addDistribution(distributions, "WMS", MigrationExecution.buildOgcService("WMS",
                 "https://provider.invalid/ows{?service,request,layers}&bbox={south,west,north,east}",
-                List.of(mapping("service", "WMS"), mapping("layers", "faults"))));
+                List.of(mapping("service", "WMS"), mapping("layers", "faults"), mapping("styles", null, ""))));
         addDistribution(distributions, "WMTS", MigrationExecution.buildOgcService("WMTS",
                 "https://provider.invalid/wmts{?service,request,layer,tilematrixset}",
                 List.of(mapping("service", "WMTS"), mapping("layer", "imagery"))));
         addDistribution(distributions, "WFS", MigrationExecution.buildOgcService("WFS",
-                "https://provider.invalid/ows{?outputFormat}&service=WFS&version=2.0.0&request=GetFeature&typeNames=ns:features",
+                "https://provider.invalid/ows{?outputFormat}&service=WFS&version=2.0.0&request=GetFeature&typeNames=ns:features&filter=bbox({minx},{maxx})",
                 List.of(mapping("outputFormat", "json", "json", "csv"))));
         JsonObject metadata = new JsonObject();
         metadata.addProperty("title", "Migration OGC integration " + UUID.randomUUID());
