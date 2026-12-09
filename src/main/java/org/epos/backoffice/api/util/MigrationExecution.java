@@ -973,7 +973,7 @@ public class MigrationExecution {
         if (!rd.webServiceContactEmails.isEmpty()) service.add("contact_points", gson.toJsonTree(rd.webServiceContactEmails));
         if (rd.providerName != null) service.addProperty("provider", rd.providerName);
         if (rd.documentationUri != null) service.addProperty("documentation_uri", rd.documentationUri);
-        service.add("visible_on", gson.toJsonTree(visibleOn(rd.mappings, type)));
+        service.add("visible_on", gson.toJsonTree(visibleOn(rd.mappings, rd.operation.getReturns(), type)));
         recordMigrationChange("distribution_type_selected", "Selected " + type + " for distribution " + rd.distribution.getInstanceId());
         return service;
     }
@@ -1016,33 +1016,38 @@ public class MigrationExecution {
                     throw new IllegalArgumentException("Multiple geographic operations require review for distribution " + distribution.getInstanceId());
                 }
             }
-            rd.visibleOn = visibleOn(rd.mappings, null);
+            rd.visibleOn = visibleOn(rd.mappings, rd.operation == null ? null : rd.operation.getReturns(), null);
             out.add(rd);
         }
         return out;
     }
 
     static List<String> visibleOn(List<Mapping> mappings, String serviceType) {
+        return visibleOn(mappings, null, serviceType);
+    }
+
+    static List<String> visibleOn(List<Mapping> mappings, List<String> returns, String serviceType) {
         boolean geographic = serviceType != null && List.of("WMS", "WMTS", "WFS")
                 .contains(serviceType.toUpperCase(java.util.Locale.ROOT));
         boolean graph = false;
         boolean table = geographic;
         boolean map = geographic;
+        List<String> formats = new ArrayList<>(safe(returns));
         for (Mapping mapping : safe(mappings)) {
             if (mapping == null) continue;
-            List<String> values = new ArrayList<>(safe(mapping.getParamValue()));
-            values.add(mapping.getDefaultValue());
-            for (String value : values) {
-                if (value == null) continue;
-                String normalized = value.toLowerCase(java.util.Locale.ROOT);
-                if (normalized.contains("covjson") || normalized.contains("cov+json")) {
-                    graph = true;
-                    map = true;
-                }
-                if (normalized.contains("geojson") || normalized.contains("geo+json")) {
-                    table = true;
-                    map = true;
-                }
+            formats.addAll(safe(mapping.getParamValue()));
+            formats.add(mapping.getDefaultValue());
+        }
+        for (String value : formats) {
+            if (value == null) continue;
+            String normalized = value.toLowerCase(java.util.Locale.ROOT);
+            if (normalized.contains("covjson") || normalized.contains("cov+json")) {
+                graph = true;
+                map = true;
+            }
+            if (normalized.contains("geojson") || normalized.contains("geo+json")) {
+                table = true;
+                map = true;
             }
         }
         List<String> result = new ArrayList<>();

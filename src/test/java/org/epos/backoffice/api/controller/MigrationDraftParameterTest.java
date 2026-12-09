@@ -63,6 +63,17 @@ class MigrationDraftParameterTest {
         assertEquals(List.of("MAP", "TABLE"), MigrationExecution.visibleOn(List.of(formats), null));
         assertEquals(null, MigrationExecution.visibleOn(List.of(), null));
     }
+    @Test
+    void includesOperationReturnsInVisibility() {
+        assertEquals(List.of("MAP", "TABLE"), MigrationExecution.visibleOn(List.of(), List.of("application/geo+json"), null));
+        assertEquals(List.of("MAP", "GRAPH"), MigrationExecution.visibleOn(List.of(), List.of("APPLICATION/COVJSON"), null));
+        Mapping format = new Mapping();
+        format.setDefaultValue("application/geo+json");
+        assertEquals(List.of("MAP", "TABLE", "GRAPH"), MigrationExecution.visibleOn(List.of(format), List.of("application/cov+json"), null));
+        assertEquals(List.of("MAP", "TABLE", "GRAPH"), MigrationExecution.visibleOn(List.of(), List.of("application/cov+json"), "WFS"));
+        assertEquals(null, MigrationExecution.visibleOn(List.of(), List.of("application/json"), null));
+        assertEquals(null, MigrationExecution.visibleOn(null, null, null));
+    }
     private static Mapping mapping(String name, String value, String... choices) {
         Mapping mapping = new Mapping();
         mapping.setVariable(name);
