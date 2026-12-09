@@ -271,7 +271,8 @@ class MigrationDraftParameterTest {
                 {"type":"HTTP","template_url":"https://example.org/api?fixed=1&bbox={minLon,minLat,maxLon,maxLat}&other=2","parameters":[]}
                 """).getAsJsonObject();
         MigrationExecution.normalizeQueryPlaceholders(service);
-        assertEquals("https://example.org/api?fixed=1&other=2", service.get("template_url").getAsString());
+        assertEquals("https://example.org/api", service.get("template_url").getAsString());
+        assertEquals(2, service.getAsJsonArray("parameters").size());
     }
     @Test
     void fillsMissingDescriptionFromName() {
@@ -286,13 +287,13 @@ class MigrationDraftParameterTest {
                  "parameters":[{"name":"start","location":"QUERY"},{"name":"end","location":"QUERY"}]}
                 """).getAsJsonObject();
         MigrationExecution.normalizeQueryPlaceholders(service);
-        assertEquals("https://example.org/api?pt=MODEL", service.get("template_url").getAsString());
+        assertEquals("https://example.org/api", service.get("template_url").getAsString());
         assertEquals("QUERY", service.getAsJsonArray("parameters").get(0).getAsJsonObject().get("location").getAsString());
         JsonObject undefined = JsonParser.parseString("""
                 {"type":"HTTP","template_url":"https://example.org/?pt=MODEL{&missing}","parameters":[]}
                 """).getAsJsonObject();
         MigrationExecution.normalizeQueryPlaceholders(undefined);
-        assertEquals("https://example.org/?pt=MODEL", undefined.get("template_url").getAsString());
+        assertEquals("https://example.org/", undefined.get("template_url").getAsString());
     }
     @Test
     void fixesLegacyPathDatesAndBlankEnumValues() {
@@ -321,9 +322,22 @@ class MigrationDraftParameterTest {
                  "parameters":[{"name":"name","location":"PATH"}]}
                 """).getAsJsonObject();
         MigrationExecution.normalizeQueryPlaceholders(service);
-        assertEquals("https://example.org/api?fixed=1", service.get("template_url").getAsString());
+        assertEquals("https://example.org/api", service.get("template_url").getAsString());
         assertEquals("feature_layer", service.getAsJsonArray("parameters").get(0).getAsJsonObject().get("name").getAsString());
         assertEquals("QUERY", service.getAsJsonArray("parameters").get(0).getAsJsonObject().get("location").getAsString());
+    }
+    @Test
+    void normalizesWfsAndIncompleteRolesWithoutLosingParameters() {
+        JsonObject payload = JsonParser.parseString("""
+                {"metadata":{"distributions":[{"web_service":{"type":"WFS","get_feature_template_url":"https://example.org/wfs?map=a%2Fb","default_output_format":"json","output_formats":["json"],"parameters":[{"name":"start","kind":"STRING","role":"START_DATE","pattern":"YYYYMMDD","default":["19821001"]}]}}]}}
+                """).getAsJsonObject();
+        MigrationExecution.normalizeDraftParameters(payload);
+        JsonObject service = payload.getAsJsonObject("metadata").getAsJsonArray("distributions").get(0).getAsJsonObject().getAsJsonObject("web_service");
+        assertEquals("json", service.get("format").getAsString());
+        assertEquals("https://example.org/wfs", service.get("get_feature_template_url").getAsString());
+        assertEquals(false, service.getAsJsonArray("parameters").get(0).getAsJsonObject().has("role"));
+        assertEquals("DATETIME", service.getAsJsonArray("parameters").get(0).getAsJsonObject().get("kind").getAsString());
+        assertEquals("a/b", service.getAsJsonArray("parameters").get(1).getAsJsonObject().getAsJsonArray("default").get(0).getAsString());
     }
     @Test
     void addsMissingDefaultsToAllowedValues() {

@@ -553,6 +553,15 @@ public class MigrationExecution {
                     if (!service.has(field) || !service.get(field).isJsonArray()) continue;
                     normalizeParameterArray(service.getAsJsonArray(field));
                 }
+                if (service.has("type") && List.of("HTTP", "DYNAMIC", "WFS").contains(service.get("type").getAsString())) {
+                    normalizeIncompleteRoles(service);
+                }
+                if (service.has("type") && "WFS".equals(service.get("type").getAsString())
+                        && service.has("default_output_format")) {
+                    service.add("format", service.remove("default_output_format"));
+                    service.remove("output_formats");
+                    recordMigrationChange("wfs_format_migrated", "Mapped the default WFS output format to format");
+                }
                 retained.add(distribution);
             } catch (IllegalArgumentException e) {
                 String kind = service.has("type") ? service.get("type").getAsString() : "";
@@ -562,6 +571,27 @@ public class MigrationExecution {
             }
         }
         metadata.add("distributions", retained);
+    }
+
+    private static void normalizeIncompleteRoles(JsonObject service) {
+        if (!service.has("parameters") || !service.get("parameters").isJsonArray()) return;
+        JsonArray parameters = service.getAsJsonArray("parameters");
+        for (List<String> roles : List.of(List.of("MIN_LON", "MIN_LAT", "MAX_LON", "MAX_LAT"), List.of("START_DATE", "END_DATE"))) {
+            Set<String> seen = new LinkedHashSet<>();
+            for (JsonElement element : parameters) {
+                JsonObject parameter = element.getAsJsonObject();
+                if (parameter.has("role") && roles.contains(parameter.get("role").getAsString())) seen.add(parameter.get("role").getAsString());
+            }
+            if (!seen.isEmpty() && seen.size() != roles.size()) {
+                for (JsonElement element : parameters) {
+                    JsonObject parameter = element.getAsJsonObject();
+                    if (parameter.has("role") && seen.contains(parameter.get("role").getAsString())) {
+                        recordMigrationChange("incomplete_role_removed", "Removed incomplete role " + parameter.get("role").getAsString() + " from parameter " + parameter.get("name"));
+                        parameter.remove("role");
+                    }
+                }
+            }
+        }
     }
 
     static void retainLegacyGeographicDistribution(JsonObject service, String kind, RuntimeException cause) {
@@ -684,7 +714,39 @@ public class MigrationExecution {
             matched.addProperty("location", "QUERY");
             recordMigrationChange("query_variable_migrated", "Query placeholder " + variable + " mapped to " + key);
         }
-        service.addProperty(field, path + (fixed.isEmpty() ? "" : "?" + String.join("&", fixed)));
+        if (!fixed.isEmpty()) {
+            JsonArray parameters = service.has("parameters") ? service.getAsJsonArray("parameters") : new JsonArray();
+            if (!service.has("parameters")) service.add("parameters", parameters);
+            for (String pair : fixed) {
+                int equals = pair.indexOf('=');
+                String key = URLDecoder.decode(equals < 0 ? pair : pair.substring(0, equals), StandardCharsets.UTF_8);
+                String value = URLDecoder.decode(equals < 0 ? "" : pair.substring(equals + 1), StandardCharsets.UTF_8);
+                if (key.isBlank() || value.isEmpty()) throw new IllegalArgumentException("Cannot represent blank fixed query parameter: " + key);
+                for (JsonElement element : parameters) {
+                    JsonObject parameter = element.getAsJsonObject();
+                    if (parameter.has("name") && key.equals(parameter.get("name").getAsString())
+                            && parameter.has("location") && "QUERY".equals(parameter.get("location").getAsString())) {
+                        throw new IllegalArgumentException("Fixed query parameter conflicts with existing parameter: " + key);
+                    }
+                }
+                JsonObject parameter = new JsonObject();
+                parameter.addProperty("name", key);
+                parameter.addProperty("label", key);
+                parameter.addProperty("location", "QUERY");
+                parameter.addProperty("kind", "STRING");
+                parameter.addProperty("position", parameters.size());
+                parameter.addProperty("required", true);
+                parameter.addProperty("read_only", true);
+                parameter.addProperty("multiple_values", false);
+                parameter.addProperty("explode", false);
+                JsonArray values = new JsonArray();
+                values.add(value);
+                parameter.add("default", values);
+                parameters.add(parameter);
+                recordMigrationChange("fixed_query_parameter_migrated", "Migrated fixed query parameter: " + key);
+            }
+        }
+        service.addProperty(field, path);
     }
 
     private static void normalizeParameterArray(JsonArray parameters) {

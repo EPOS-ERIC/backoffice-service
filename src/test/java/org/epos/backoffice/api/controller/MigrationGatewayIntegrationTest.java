@@ -69,6 +69,10 @@ class MigrationGatewayIntegrationTest {
         addDistribution(distributions, "WFS", MigrationExecution.buildOgcService("WFS",
                 "https://provider.invalid/ows{?outputFormat}&service=WFS&version=2.0.0&request=GetFeature&typeNames=ns:features&filter=bbox({minx},{maxx})",
                 List.of(mapping("outputFormat", "json", "json", "csv"))));
+        addDistribution(distributions, "HTTP", JsonParser.parseString("""
+                {"type":"HTTP","template_url":"https://provider.invalid/api?fixed=1","method":"GET","format":"application/json",
+                 "parameters":[{"name":"start","label":"Start","kind":"STRING","location":"QUERY","role":"START_DATE","pattern":"YYYYMMDD","default":["19821001"],"position":0,"required":false,"read_only":false,"multiple_values":false,"explode":false}]}
+                """).getAsJsonObject());
         JsonObject metadata = new JsonObject();
         metadata.addProperty("title", "Migration OGC integration " + UUID.randomUUID());
         metadata.addProperty("description", "Migration OGC contract test");
@@ -88,7 +92,7 @@ class MigrationGatewayIntegrationTest {
         JsonArray stored = JsonParser.parseString(detail.body()).getAsJsonObject().getAsJsonObject("metadata").getAsJsonArray("distributions");
         Set<String> types = new HashSet<>();
         for (var distribution : stored) types.add(distribution.getAsJsonObject().getAsJsonObject("web_service").get("type").getAsString());
-        assertEquals(Set.of("WMS", "WMTS", "WFS"), types);
+        assertEquals(Set.of("WMS", "WMTS", "WFS", "HTTP"), types);
     }
 
     private void addDistribution(JsonArray distributions, String type, JsonObject service) {
