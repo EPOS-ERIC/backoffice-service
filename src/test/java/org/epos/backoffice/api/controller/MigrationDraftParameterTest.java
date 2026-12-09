@@ -54,7 +54,8 @@ class MigrationDraftParameterTest {
         Mapping formats = new Mapping();
         formats.setParamValue(List.of("application/EPOS.GEO+JSON", "APPLICATION/COVJSON"));
         assertEquals(List.of("MAP", "TABLE", "GRAPH"), MigrationExecution.visibleOn(List.of(formats), null));
-        for (String type : List.of("WMS", "wmts", "WFS")) {
+        assertEquals(List.of("MAP"), MigrationExecution.visibleOn(List.of(formats), List.of("application/covjson"), "WMS"));
+        for (String type : List.of("wmts", "WFS")) {
             assertEquals(List.of("MAP", "TABLE"), MigrationExecution.visibleOn(List.of(), type));
             assertEquals(List.of("MAP", "TABLE", "GRAPH"), MigrationExecution.visibleOn(List.of(formats), type));
         }
@@ -80,6 +81,23 @@ class MigrationDraftParameterTest {
         mapping.setDefaultValue(value);
         mapping.setParamValue(List.of(choices));
         return mapping;
+    }
+
+    @Test
+    void convertsExplicitBooleanRangesToScalarDefaults() {
+        Mapping mapping = mapping("preferredOnly", "true", "true", "false");
+        mapping.setRange("http://www.w3.org/2001/XMLSchema#boolean");
+        assertEquals("BOOLEAN", MigrationExecution.parameterKind(mapping));
+        mapping.setRange("string");
+        assertEquals("STRING", MigrationExecution.parameterKind(mapping));
+        JsonObject payload = JsonParser.parseString("""
+                {"metadata":{"distributions":[{"web_service":{"parameters":[{"name":"preferredOnly","kind":"BOOLEAN","default":["true"],"enum":["true","false"],"multiple_values":false}]}}]}}
+                """).getAsJsonObject();
+        MigrationExecution.normalizeDraftParameters(payload);
+        JsonObject parameter = payload.getAsJsonObject("metadata").getAsJsonArray("distributions").get(0).getAsJsonObject().getAsJsonObject("web_service").getAsJsonArray("parameters").get(0).getAsJsonObject();
+        assertEquals(true, parameter.get("default").getAsBoolean());
+        assertEquals(false, parameter.has("enum"));
+        assertEquals(false, parameter.has("multiple_values"));
     }
 
     @Test
@@ -115,7 +133,10 @@ class MigrationDraftParameterTest {
         assertEquals("ns:features", service.get("default_feature_type").getAsString());
         assertEquals("2.0.0", service.get("version").getAsString());
         assertEquals("json", service.get("default_output_format").getAsString());
-        assertEquals(0, service.getAsJsonArray("parameters").size());
+        JsonObject format = service.getAsJsonArray("parameters").get(0).getAsJsonObject();
+        assertEquals("outputFormat", format.get("name").getAsString());
+        assertEquals("FORMAT", format.get("role").getAsString());
+        assertEquals(2, format.getAsJsonArray("enum").size());
     }
 
     @Test
@@ -193,7 +214,7 @@ class MigrationDraftParameterTest {
         List<Mapping> mappings = List.of(mapping("outputFormat", "json"), mapping("legacyName", "value"), mapping("unused", "ignored"));
         JsonObject service = MigrationExecution.buildOgcService("WFS", source, mappings);
         var parameters = service.getAsJsonArray("parameters");
-        assertEquals(1, parameters.size());
+        assertEquals(2, parameters.size());
         assertEquals("custom", parameters.get(0).getAsJsonObject().get("name").getAsString());
         assertEquals("legacyName", parameters.get(0).getAsJsonObject().get("label").getAsString());
     }
@@ -386,7 +407,7 @@ class MigrationDraftParameterTest {
         assertEquals("YYYY-MM-DD", MigrationExecution.dateTimeLayout("yyyy-MM-dd"));
         assertEquals("YYYY-MM-DDThh:mm:ssZ", MigrationExecution.dateTimeLayout("yyyy-MM-dd'T'HH:mm:ss'Z'"));
         assertEquals("YYYY-MM-DDThh:mm:ssZ", MigrationExecution.dateTimeLayout("YYYY-MM-DDTHH:MM:SSZ"));
-        assertEquals("YYYY-MM-DDThh:mm:ss.SSSZ", MigrationExecution.dateTimeLayout("YYYY-MM-DDThh:mm:ss.SSSZ"));
+        assertEquals("YYYY-MM-DDThh:mm:ss.000Z", MigrationExecution.dateTimeLayout("YYYY-MM-DDThh:mm:ss.SSSZ"));
         assertEquals("YYYYMMDD", MigrationExecution.dateTimeLayout("YYYYMMDD"));
         assertEquals("YYYY", MigrationExecution.dateTimeLayout("YYYY"));
         assertEquals("YYYY-MM-DD hh:mm", MigrationExecution.dateTimeLayout("YYYY-MM-DD HH:mm"));

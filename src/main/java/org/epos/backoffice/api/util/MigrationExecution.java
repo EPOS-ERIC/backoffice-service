@@ -185,7 +185,7 @@ public class MigrationExecution {
             case "YYYY" -> "YYYY";
             case "YYYY-MM-DD HH:mm" -> "YYYY-MM-DD hh:mm";
             case "YYYY-MM-DDTHH:MM:SS" -> "YYYY-MM-DDThh:mm:ss";
-            case "YYYY-MM-DDThh:mm:ss.SSSZ" -> "YYYY-MM-DDThh:mm:ss.SSSZ";
+            case "YYYY-MM-DDThh:mm:ss.SSSZ" -> "YYYY-MM-DDThh:mm:ss.000Z";
             case "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-ddTHH:mm:ss", "YYYY-MM-DDThh:mm:ss" -> "YYYY-MM-DDThh:mm:ss";
             case "yyyy-MM-dd HH:mm:ss", "YYYY-MM-DD hh:mm:ss" -> "YYYY-MM-DD hh:mm:ss";
             case "yyyy-MM-dd'T'HH:mm:ss'Z'", "YYYY-MM-DDThh:mm:ssZ", "YYYY-MM-DDTHH:MM:SSZ" -> "YYYY-MM-DDThh:mm:ssZ";
@@ -384,6 +384,21 @@ public class MigrationExecution {
             }
             service.resultLimitEditable = limit != null && !bool(limit.getReadOnlyValue());
             service.parameters = ogcCustomParameters(template, mappings, type);
+            JsonObject formatParameter = new JsonObject();
+            formatParameter.addProperty("name", "outputFormat");
+            formatParameter.addProperty("label", "Output format");
+            formatParameter.addProperty("location", "QUERY");
+            formatParameter.addProperty("kind", "STRING");
+            formatParameter.addProperty("role", "FORMAT");
+            formatParameter.addProperty("position", service.parameters.size());
+            formatParameter.addProperty("required", false);
+            formatParameter.addProperty("read_only", true);
+            formatParameter.addProperty("multiple_values", false);
+            formatParameter.addProperty("explode", false);
+            formatParameter.add("default", gson.toJsonTree(List.of(service.defaultOutputFormat)));
+            formatParameter.add("enum", gson.toJsonTree(formats));
+            service.parameters.add(formatParameter);
+            recordMigrationChange("wfs_format_parameter_migrated", "Configured WFS outputFormat with the source format choices");
             return gson.toJsonTree(service).getAsJsonObject();
         } else {
             if (!"WMS".equals(type) && !"WMTS".equals(type)) throw new IllegalArgumentException("Unsupported OGC service type: " + type);
@@ -457,7 +472,7 @@ public class MigrationExecution {
             HTTPDatasetExport.Parameter parameter = new HTTPDatasetExport.Parameter();
             parameter.setName(path ? name : queryName);
             parameter.setLabel(mapping.getLabel() == null || mapping.getLabel().isBlank() ? name : mapping.getLabel());
-            parameter.setKind("STRING");
+            parameter.setKind(parameterKind(mapping));
             parameter.setPosition(result.size());
             parameter.setLocation(path ? "PATH" : "QUERY");
             parameter.setRequired(bool(mapping.getRequired()));
@@ -472,6 +487,13 @@ public class MigrationExecution {
             result.add(gson.toJsonTree(parameter));
         }
         return result;
+    }
+
+    static String parameterKind(Mapping mapping) {
+        String range = mapping.getRange();
+        if (range == null) return "STRING";
+        String normalized = range.trim().toLowerCase(java.util.Locale.ROOT);
+        return List.of("boolean", "bool", "xsd:boolean", "http://www.w3.org/2001/xmlschema#boolean", "https://www.w3.org/2001/xmlschema#boolean").contains(normalized) ? "BOOLEAN" : "STRING";
     }
 
     private static Mapping uniqueMapping(List<Mapping> mappings, String... names) {
@@ -755,6 +777,24 @@ public class MigrationExecution {
             JsonObject parameter = element.getAsJsonObject();
             JsonObject original = parameter.deepCopy();
             parameter.remove("property");
+            if (parameter.has("kind") && "BOOLEAN".equals(parameter.get("kind").getAsString())) {
+                if (parameter.has("multiple_values") && parameter.get("multiple_values").getAsBoolean()) {
+                    throw new IllegalArgumentException("Boolean parameter cannot have multiple values: " + parameter.get("name"));
+                }
+                if (parameter.has("enum")) {
+                    Set<Boolean> choices = new LinkedHashSet<>();
+                    for (JsonElement value : parameter.getAsJsonArray("enum")) choices.add(parseBooleanValue(value.getAsString()));
+                    if (!choices.isEmpty() && choices.size() != 2) throw new IllegalArgumentException("Boolean enum cannot represent a single allowed value: " + parameter.get("name"));
+                    parameter.remove("enum");
+                }
+                if (parameter.has("default")) {
+                    JsonArray values = parameter.getAsJsonArray("default");
+                    if (values.size() != 1) throw new IllegalArgumentException("Boolean default must contain one value: " + parameter.get("name"));
+                    parameter.addProperty("default", parseBooleanValue(values.get(0).getAsString()));
+                }
+                parameter.remove("multiple_values");
+                parameter.remove("pattern");
+            }
             if (parameter.has("location") && "PATH".equals(parameter.get("location").getAsString())
                     && (!parameter.has("required") || !parameter.get("required").getAsBoolean())) {
                 log.warn("Marking path parameter {} as required for the Gateway", parameter.get("name"));
@@ -866,6 +906,12 @@ public class MigrationExecution {
                 }
             }
         }
+    }
+
+    private static boolean parseBooleanValue(String value) {
+        if ("true".equalsIgnoreCase(value)) return true;
+        if ("false".equalsIgnoreCase(value)) return false;
+        throw new IllegalArgumentException("Invalid boolean value: " + value);
     }
 
     static void recordSourceCategory(LinkedEntity reference, Category category) {
@@ -1027,6 +1073,7 @@ public class MigrationExecution {
     }
 
     static List<String> visibleOn(List<Mapping> mappings, List<String> returns, String serviceType) {
+        if (serviceType != null && "WMS".equalsIgnoreCase(serviceType)) return List.of("MAP");
         boolean geographic = serviceType != null && List.of("WMS", "WMTS", "WFS")
                 .contains(serviceType.toUpperCase(java.util.Locale.ROOT));
         boolean graph = false;
@@ -1258,7 +1305,7 @@ public class MigrationExecution {
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
-                        parameter.setKind("STRING");
+                        parameter.setKind(parameterKind(mapping1));
                         parameters.add(parameter);
                         position++;
                     }
@@ -1372,7 +1419,7 @@ public class MigrationExecution {
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
-                        parameter.setKind("STRING");
+                        parameter.setKind(parameterKind(mapping1));
                         parameters.add(parameter);
                         position++;
                     }
@@ -1506,7 +1553,7 @@ public class MigrationExecution {
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
-                        parameter.setKind("STRING");
+                        parameter.setKind(parameterKind(mapping1));
                         mapParameters.add(parameter);
                         position++;
                     }
@@ -1658,7 +1705,7 @@ public class MigrationExecution {
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
-                        parameter.setKind("STRING");
+                        parameter.setKind(parameterKind(mapping1));
                         mapParameters.add(parameter);
                         position++;
                     }
@@ -1804,7 +1851,7 @@ public class MigrationExecution {
                         if(isPathParameter(templateSplit[0], mapping1.getVariable()))
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
-                        parameter.setKind("STRING");
+                        parameter.setKind(parameterKind(mapping1));
                         mapParameters.add(parameter);
                         position++;
                     }
