@@ -316,13 +316,13 @@ public class MigrationExecution {
                     if (!composite.matches()) {
                         if (key.equalsIgnoreCase("CQL_FILTER") || key.equalsIgnoreCase("FILTER")) {
                             if (key.equalsIgnoreCase("CQL_FILTER") && isPotentialCqlBbox(decodedFilter)) {
-                                if (compositeQueries.putIfAbsent(key, value) != null) throw new IllegalArgumentException("Repeated composite query: " + key);
+                                addCompositeQuery(key, value);
                             } else {
                                 unsupportedFilters.add(key);
                                 recordMigrationChange("ogc_filter_review", key + " expression requires manual reconstruction");
                             }
                         } else {
-                            if (compositeQueries.putIfAbsent(key, value) != null) throw new IllegalArgumentException("Repeated composite query: " + key);
+                            addCompositeQuery(key, value);
                         }
                         continue;
                     }
@@ -333,7 +333,7 @@ public class MigrationExecution {
                         if (previous != null && !previous.equalsIgnoreCase(key)) throw new IllegalArgumentException("Ambiguous OGC query variable: " + variable);
                     } else {
                         for (String variable : variables) compositeVariables.add(variable.trim().toLowerCase(java.util.Locale.ROOT));
-                        if (compositeQueries.putIfAbsent(key, value) != null) throw new IllegalArgumentException("Repeated composite query: " + key);
+                        addCompositeQuery(key, value);
                         if (key.equalsIgnoreCase("FILTER") || key.equalsIgnoreCase("CQL_FILTER")) {
                             unsupportedFilters.add(key);
                             recordMigrationChange("ogc_filter_review", key + " expression requires manual reconstruction");
@@ -345,6 +345,17 @@ public class MigrationExecution {
                         .add(URLDecoder.decode(value, StandardCharsets.UTF_8));
                 providerQuery.add(pair);
             }
+        }
+
+        void addCompositeQuery(String key, String value) {
+            if (compositeQueries.containsKey(key)) {
+                if (key.equalsIgnoreCase("BBOX")) {
+                    recordMigrationChange("ogc_duplicate_bbox_omitted", "Ignored repeated bbox after the first occurrence");
+                    return;
+                }
+                throw new IllegalArgumentException("Repeated composite query: " + key);
+            }
+            compositeQueries.put(key, value);
         }
 
         String fixedValue(String... names) {
@@ -440,12 +451,12 @@ public class MigrationExecution {
             boolean reserved = "WFS".equals(type) ? isWfsReservedParameter(name) || isWfsReservedParameter(variable.getValue())
                     : isOgcMapReservedParameter(name, "WMTS".equals(type)) || isOgcMapReservedParameter(variable.getValue(), "WMTS".equals(type));
             if (!reserved && findMapping(mappings, name) == null) {
-                recordMigrationChange("query_variable_review", "OGC query expansion has no source mapping: " + name);
-                throw new IllegalArgumentException("OGC query expansion has no source mapping: " + name);
+                // An undefined RFC 6570 expansion variable has no value: omit it, but retain the audit.
+                recordMigrationChange("query_variable_omitted_optional", "Undefined optional OGC query variable: " + name);
             }
         }
         if (!template.unsupportedFilters.isEmpty()) {
-            throw new IllegalArgumentException("OGC filter requires manual reconstruction: " + String.join(", ", template.unsupportedFilters));
+            recordMigrationChange("ogc_filter_omitted", "Omitted unsupported OGC filter(s) to continue ingestion: " + String.join(", ", template.unsupportedFilters));
         }
         for (Map.Entry<String, String> entry : template.compositeQueries.entrySet()) {
             if (!"CQL_FILTER".equalsIgnoreCase(entry.getKey())) continue;
@@ -890,15 +901,18 @@ public class MigrationExecution {
         String template = service.get(field).getAsString();
         int separator = template.indexOf('?');
         if (separator < 0) return;
-        String path = template.substring(0, separator);
-        Matcher continuation = Pattern.compile("\\{&([^{}]+)}").matcher(template.substring(separator + 1));
+        boolean expansionAtQueryStart = separator > 0 && template.charAt(separator - 1) == '{';
+        String path = template.substring(0, expansionAtQueryStart ? separator - 1 : separator);
         StringBuffer query = new StringBuffer();
         Set<String> expandedVariables = new LinkedHashSet<>();
-        while (continuation.find()) {
-            for (String rawVariable : continuation.group(1).split(",", -1)) {
+        int cursor = expansionAtQueryStart ? separator - 1 : separator + 1;
+        for (SourceTemplateModel.Expression continuation : new SourceTemplateModel(template).expressions()) {
+            if (!continuation.isQueryExpansion()) continue;
+            query.append(template, cursor, continuation.start());
+            for (String rawVariable : continuation.body().split(",", -1)) {
                 String variable = rawVariable.trim();
                 if (!expandedVariables.add(variable)) throw new IllegalArgumentException("Repeated query expansion variable: " + variable);
-                if (!variable.matches("[A-Za-z0-9_.%-]+") || path.contains("{" + variable + "}")) {
+                if (!variable.matches("[A-Za-z0-9_.%-]+(?:\\[[A-Za-z0-9_.%-]*\\])*") || path.contains("{" + variable + "}")) {
                     throw new IllegalArgumentException("Unsupported query template variable: " + variable);
                 }
                 JsonObject found = null;
@@ -912,16 +926,15 @@ public class MigrationExecution {
                     }
                 }
                 if (found == null) {
-                    recordMigrationChange("query_variable_review", "Query expansion has no source mapping: " + variable);
-                    throw new IllegalArgumentException("Query expansion has no source mapping: " + variable);
+                    recordMigrationChange("query_variable_omitted_optional", "Undefined optional query variable: " + variable);
                 } else {
                     found.addProperty("location", "QUERY");
                     recordMigrationChange("query_variable_migrated", "Migrated query variable: " + variable);
                 }
             }
-            continuation.appendReplacement(query, "");
+            cursor = continuation.end();
         }
-        continuation.appendTail(query);
+        query.append(template, cursor, template.length());
         List<String> fixed = new ArrayList<>();
         Pattern placeholder = Pattern.compile("^\\{([^{}]+)}$");
         for (String pair : query.toString().split("&", -1)) {
@@ -931,6 +944,10 @@ public class MigrationExecution {
             if ((match.matches() && match.group(1).contains(",")) || (!match.matches() && (value.contains("{") || value.contains("}")))) {
                 if (equals < 0) throw new IllegalArgumentException("Composite query has no name: " + pair);
                 String key = URLDecoder.decode(pair.substring(0, equals), StandardCharsets.UTF_8);
+                if (key.equalsIgnoreCase("BBOX") && hasTemplateParameter(service, key)) {
+                    recordMigrationChange("duplicate_bbox_omitted", "Ignored repeated HTTP bbox after the first occurrence");
+                    continue;
+                }
                 Matcher referenced = Pattern.compile("\\{([^{}]+)}").matcher(value);
                 while (referenced.find()) for (String part : referenced.group(1).split(",")) {
                     if (expandedVariables.contains(part.trim()))
@@ -996,6 +1013,16 @@ public class MigrationExecution {
             }
         }
         service.addProperty(field, path);
+    }
+
+    private static boolean hasTemplateParameter(JsonObject service, String key) {
+        if (!service.has("parameters") || !service.get("parameters").isJsonArray()) return false;
+        for (JsonElement element : service.getAsJsonArray("parameters")) {
+            JsonObject parameter = element.getAsJsonObject();
+            if (parameter.has("name") && key.equals(parameter.get("name").getAsString())
+                    && parameter.has("kind") && "TEMPLATE".equals(parameter.get("kind").getAsString())) return true;
+        }
+        return false;
     }
 
     static void migrateCompositeQuery(JsonObject service, String path, String key, String encoded) {

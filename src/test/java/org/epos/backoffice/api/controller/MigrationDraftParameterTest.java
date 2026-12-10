@@ -35,15 +35,69 @@ class MigrationDraftParameterTest {
     }
 
     @Test
-    void rejectsComplexFilterAndRecordsReview() {
+    void omitsComplexFilterAndContinuesIngestion() {
         MigrationExecution.beginMigrationDebug();
         try {
-            assertThrows(IllegalArgumentException.class, () -> MigrationExecution.buildOgcService("WFS",
+            JsonObject service = MigrationExecution.buildOgcService("WFS",
                     "https://example.org/ows?service=WFS&version=2.0.0&typeName=layer&filter=bbox({minx},{maxx})&tenant=one",
-                    List.of(mapping("outputFormat", "json"))));
+                    List.of(mapping("outputFormat", "json")));
+            assertEquals("https://example.org/ows?tenant=one", service.get("get_feature_template_url").getAsString());
             var events = MigrationExecution.endMigrationDebug();
             assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
-                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("ogc_filter_review")));
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("ogc_filter_omitted")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
+    }
+    @Test
+    void omitsUnsupportedWmsFilterForIngestion() {
+        MigrationExecution.beginMigrationDebug();
+        try {
+            JsonObject service = MigrationExecution.buildOgcService("WMS",
+                    "https://example.org/ows?service=WMS&version=1.3.0&layers=layer&CQL_FILTER=BBOX({west,south,east,north})",
+                    List.of(mapping("layers", "layer", "layer"), mapping("styles", "", "")));
+            assertEquals("https://example.org/ows?version=1.3.0&service=WMS&request=GetCapabilities", service.get("capabilities_url").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("ogc_filter_omitted")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
+    }
+    @Test
+    void keepsFirstBboxAndOmitsRepeatedBbox() {
+        MigrationExecution.beginMigrationDebug();
+        try {
+            MigrationExecution.OgcTemplate template = new MigrationExecution.OgcTemplate(
+                    "https://example.org/ows?bbox={south,west,north,east}&bbox={west,south,east,north}");
+            assertEquals(1, template.compositeQueries.size());
+            assertEquals("{south,west,north,east}", template.compositeQueries.get("bbox"));
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("ogc_duplicate_bbox_omitted")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
+    }
+    @Test
+    void keepsFirstBboxAndOmitsRepeatedHttpBbox() {
+        JsonObject service = JsonParser.parseString("""
+                {"type":"HTTP","template_url":"https://example.org/api?bbox={south,west,north,east}&bbox={west,south,east,north}","parameters":[
+                {"name":"south","label":"South","kind":"STRING","location":"QUERY","role":"MIN_LAT","default":["1"],"required":true,"read_only":false},
+                {"name":"west","label":"West","kind":"STRING","location":"QUERY","role":"MIN_LON","default":["2"],"required":true,"read_only":false},
+                {"name":"north","label":"North","kind":"STRING","location":"QUERY","role":"MAX_LAT","default":["3"],"required":true,"read_only":false},
+                {"name":"east","label":"East","kind":"STRING","location":"QUERY","role":"MAX_LON","default":["4"],"required":true,"read_only":false}]}
+                """).getAsJsonObject();
+        JsonObject payload = JsonParser.parseString("{\"metadata\":{\"distributions\":[{}]}}").getAsJsonObject();
+        payload.getAsJsonObject("metadata").getAsJsonArray("distributions").get(0).getAsJsonObject().add("web_service", service);
+        MigrationExecution.beginMigrationDebug();
+        try {
+            MigrationExecution.normalizeDraftParameters(payload);
+            assertEquals(1, service.getAsJsonArray("parameters").size());
+            assertEquals("{{.south}},{{.west}},{{.north}},{{.east}}", service.getAsJsonArray("parameters").get(0).getAsJsonObject().get("template").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("duplicate_bbox_omitted")));
         } finally {
             MigrationExecution.endMigrationDebug();
         }
@@ -394,17 +448,18 @@ class MigrationDraftParameterTest {
     }
 
     @Test
-    void importsGeologicalWfsWithComplexCqlMarkedForReview() {
+    void importsGeologicalWfsWithComplexCqlOmittedForIngestion() {
         String source = "https://data.geoscience.earth/api/wfsGeologicUnit{?service,request,typenames,version,outputFormat}&CQL_FILTER=bbox({geometry_name},{minlongitude, minlatitude, maxlongitude, maxlatitude}){%20AND%20source}";
         MigrationExecution.beginMigrationDebug();
         try {
-            assertThrows(IllegalArgumentException.class, () -> MigrationExecution.buildOgcService("WFS", source, List.of(
+            JsonObject service = MigrationExecution.buildOgcService("WFS", source, List.of(
                     mapping("service", "WFS"), mapping("request", "GetFeature"),
                     mapping("version", "2.0.2"), mapping("typenames", "epos-gsmlp:GeologicUnitView"),
-                    mapping("outputFormat", "json", "json"), mapping("geometry_name", "shape"))));
+                    mapping("outputFormat", "json", "json"), mapping("geometry_name", "shape")));
+            assertEquals("https://data.geoscience.earth/api/wfsGeologicUnit", service.get("get_feature_template_url").getAsString());
             var events = MigrationExecution.endMigrationDebug();
             assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
-                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("ogc_filter_review")));
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("ogc_filter_omitted")));
         } finally {
             MigrationExecution.endMigrationDebug();
         }
@@ -547,6 +602,9 @@ class MigrationDraftParameterTest {
         SourceTemplateModel unknown = new SourceTemplateModel("https://example.org/{%20AND%20source}");
         assertEquals(null, unknown.expressions().get(0).auditVariables());
         assertEquals("https://example.org/{%20AND%20source}", unknown.forHttpExport());
+        SourceTemplateModel structured = new SourceTemplateModel("https://example.org/api{?filter[id][in][],missing}");
+        assertEquals(1, structured.expressions().size());
+        assertEquals("filter[id][in][],missing", structured.expressions().get(0).body());
     }
     @Test
     void rejectsCompositeVariableAlsoUsedIndependently() {
@@ -573,19 +631,55 @@ class MigrationDraftParameterTest {
         JsonObject undefined = JsonParser.parseString("""
                 {"type":"HTTP","template_url":"https://example.org/?pt=MODEL{&missing}","parameters":[]}
                 """).getAsJsonObject();
-        assertThrows(IllegalArgumentException.class, () -> MigrationExecution.normalizeQueryPlaceholders(undefined));
+        MigrationExecution.beginMigrationDebug();
+        try {
+            MigrationExecution.normalizeQueryPlaceholders(undefined);
+            assertEquals("https://example.org/", undefined.get("template_url").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("query_variable_omitted_optional")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
     }
     @Test
-    void rejectsUnmappedOgcExpansionAndUnrepresentedWfsBbox() {
+    void omitsUnmappedOptionalOgcExpansionButNotUnrepresentedWfsBbox() {
         String base = "https://example.org/ows?service=WFS&version=2.0.0&typeName=layer";
         List<Mapping> mappings = List.of(mapping("outputFormat", "json"));
-        assertThrows(IllegalArgumentException.class, () -> MigrationExecution.buildOgcService("WFS", base + "{&unmapped}", mappings));
+        MigrationExecution.beginMigrationDebug();
+        try {
+            JsonObject converted = MigrationExecution.buildOgcService("WFS", base + "{&unmapped}", mappings);
+            assertEquals("https://example.org/ows", converted.get("get_feature_template_url").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("query_variable_omitted_optional")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
         assertThrows(IllegalArgumentException.class, () -> MigrationExecution.buildOgcService("WFS", base + "{&bbox}", mappings));
         assertThrows(IllegalArgumentException.class, () -> MigrationExecution.buildOgcService("WFS", base + "{&outputFormat,outputFormat}", mappings));
         JsonObject repeated = JsonParser.parseString("""
                 {"type":"HTTP","template_url":"https://example.org/api?{&a}{&a}","parameters":[{"name":"a","location":"QUERY"}]}
                 """).getAsJsonObject();
         assertThrows(IllegalArgumentException.class, () -> MigrationExecution.normalizeQueryPlaceholders(repeated));
+    }
+    @Test
+    void retainsStructuredQueryNamesWithExplicitMapping() {
+        JsonObject service = JsonParser.parseString("""
+                {"type":"HTTP","template_url":"https://example.org/api{?filter[id][in][],missing}","parameters":[{"name":"filter[id][in][]","location":"QUERY"}]}
+                """).getAsJsonObject();
+        MigrationExecution.beginMigrationDebug();
+        try {
+            MigrationExecution.normalizeQueryPlaceholders(service);
+            assertEquals("https://example.org/api", service.get("template_url").getAsString());
+            assertEquals("filter[id][in][]", service.getAsJsonArray("parameters").get(0).getAsJsonObject().get("name").getAsString());
+            assertEquals("QUERY", service.getAsJsonArray("parameters").get(0).getAsJsonObject().get("location").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertEquals(true, java.util.stream.StreamSupport.stream(events.spliterator(), false)
+                    .anyMatch(event -> event.getAsJsonObject().get("action").getAsString().equals("query_variable_omitted_optional")));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
     }
     @Test
     void fixesLegacyPathDatesAndBlankEnumValues() {

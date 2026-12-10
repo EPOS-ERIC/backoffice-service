@@ -2,12 +2,9 @@ package org.epos.backoffice.api.util;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /** Lossless lexical view of a source URI template. This is not a full RFC 6570 parser. */
 final class SourceTemplateModel {
-    private static final Pattern EXPRESSION = Pattern.compile("\\{([^{}]*)}");
     private final String source;
     private final List<Expression> expressions;
 
@@ -28,15 +25,27 @@ final class SourceTemplateModel {
     SourceTemplateModel(String source) {
         this.source = source;
         List<Expression> parsed = new ArrayList<>();
-        Matcher matcher = EXPRESSION.matcher(source);
-        while (matcher.find()) {
-            String body = matcher.group(1);
+        int cursor = 0;
+        while (cursor < source.length()) {
+            int start = source.indexOf('{', cursor);
+            if (start < 0) break;
+            int brackets = 0;
+            int end = -1;
+            for (int index = start + 1; index < source.length(); index++) {
+                char current = source.charAt(index);
+                if (current == '[') brackets++;
+                else if (current == ']' && brackets > 0) brackets--;
+                else if (current == '}' && brackets == 0) { end = index; break; }
+            }
+            if (end < 0) break;
+            String body = source.substring(start + 1, end);
             String operator = "";
             if (body.startsWith("?") || body.startsWith("&")) {
                 operator = body.substring(0, 1);
                 body = body.substring(1);
             }
-            parsed.add(new Expression(matcher.start(), matcher.end(), operator, body));
+            parsed.add(new Expression(start, end + 1, operator, body));
+            cursor = end + 1;
         }
         this.expressions = List.copyOf(parsed);
     }

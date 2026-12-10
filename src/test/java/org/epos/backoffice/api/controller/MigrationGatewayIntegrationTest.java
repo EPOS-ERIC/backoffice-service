@@ -98,12 +98,13 @@ class MigrationGatewayIntegrationTest {
                         coordinate("south", "20", "schema:south"), coordinate("east", "10", "schema:east"), coordinate("north", "30", "schema:north"),
                         typedValue("score", "2.5", "xsd:double"), typedValue("enabled", "true", "xsd:boolean"), typedValue("country", "O'Brien", "xsd:string"))));
         addDistribution(distributions, "HTTP", JsonParser.parseString("""
-                {"type":"HTTP","template_url":"https://provider.invalid/api?fixed=1&bbox={south,west,north,east}","method":"GET","format":"application/json",
+                {"type":"HTTP","template_url":"https://provider.invalid/api?fixed=1&bbox={south,west,north,east}&bbox={west,south,east,north}&filter[id][in][]={owner}","method":"GET","format":"application/json",
                  "parameters":[{"name":"start","label":"Start","kind":"STRING","location":"QUERY","role":"START_DATE","pattern":"YYYYMMDD","default":["19821001"],"position":0,"required":false,"read_only":false,"multiple_values":false,"explode":false},
                  {"name":"south","label":"South","kind":"STRING","location":"QUERY","role":"MIN_LAT","default":["1"],"position":1,"required":true,"read_only":false,"multiple_values":false,"explode":false},
                  {"name":"west","label":"West","kind":"STRING","location":"QUERY","role":"MIN_LON","default":["2"],"position":2,"required":true,"read_only":false,"multiple_values":false,"explode":false},
                  {"name":"north","label":"North","kind":"STRING","location":"QUERY","role":"MAX_LAT","default":["3"],"position":3,"required":true,"read_only":false,"multiple_values":false,"explode":false},
-                 {"name":"east","label":"East","kind":"STRING","location":"QUERY","role":"MAX_LON","default":["4"],"position":4,"required":true,"read_only":false,"multiple_values":false,"explode":false}]}
+                 {"name":"east","label":"East","kind":"STRING","location":"QUERY","role":"MAX_LON","default":["4"],"position":4,"required":true,"read_only":false,"multiple_values":false,"explode":false},
+                 {"name":"owner","label":"Owner","kind":"STRING","location":"QUERY","default":["owner-id"],"position":5,"required":false,"read_only":false,"multiple_values":false,"explode":false}]}
                 """).getAsJsonObject());
         JsonObject metadata = new JsonObject();
         metadata.addProperty("title", "Migration OGC integration " + UUID.randomUUID());
