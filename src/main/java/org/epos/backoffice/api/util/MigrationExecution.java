@@ -63,6 +63,55 @@ public class MigrationExecution {
         }
     }
 
+    // Record source structure without copying query literals, defaults or credentials into debug output.
+    static void recordOperationAudit(Operation operation, List<Mapping> mappings) {
+        JsonArray events = migrationDebug.get();
+        if (events == null || operation == null) return;
+        JsonObject event = new JsonObject();
+        event.addProperty("action", "source_operation_audit");
+        event.addProperty("operation_id", operation.getInstanceId());
+        event.addProperty("method", operation.getMethod());
+        String source = operation.getTemplate();
+        if (source != null) {
+            try {
+                byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(source.getBytes(StandardCharsets.UTF_8));
+                event.addProperty("template_sha256", java.util.HexFormat.of().formatHex(digest));
+            } catch (java.security.NoSuchAlgorithmException e) {
+                throw new IllegalStateException("SHA-256 is unavailable", e);
+            }
+            JsonArray expressions = new JsonArray();
+            int unrecognized = 0;
+            for (SourceTemplateModel.Expression parsed : new SourceTemplateModel(source).expressions()) {
+                List<String> names = parsed.auditVariables();
+                if (names != null) {
+                    JsonObject expression = new JsonObject();
+                    expression.addProperty("operator", parsed.operator());
+                    expression.add("variables", gson.toJsonTree(names));
+                    expressions.add(expression);
+                } else unrecognized++;
+            }
+            event.add("template_expressions", expressions);
+            event.addProperty("unrecognized_template_expressions", unrecognized);
+        }
+        JsonArray fields = new JsonArray();
+        for (Mapping mapping : safe(mappings)) {
+            if (mapping == null) continue;
+            JsonObject field = new JsonObject();
+            field.addProperty("source_id", mapping.getInstanceId());
+            field.addProperty("name", mapping.getVariable());
+            field.addProperty("range", mapping.getRange());
+            field.addProperty("property", mapping.getProperty());
+            field.addProperty("required", bool(mapping.getRequired()));
+            field.addProperty("read_only", bool(mapping.getReadOnlyValue()));
+            field.addProperty("multiple_values", bool(mapping.getMultipleValues()));
+            field.addProperty("has_default", mapping.getDefaultValue() != null && !mapping.getDefaultValue().isBlank());
+            field.addProperty("choice_count", safe(mapping.getParamValue()).size());
+            fields.add(field);
+        }
+        event.add("mappings", fields);
+        events.add(event);
+    }
+
     // =====================================================================
     // Null / existence check helpers
     // =====================================================================
@@ -165,13 +214,11 @@ public class MigrationExecution {
         return result;
     }
 
-    private static String templateBase(Operation operation) {
+    static String templateBase(Operation operation) {
         if (operation == null || operation.getTemplate() == null || operation.getTemplate().isBlank()) {
             throw new IllegalArgumentException("A web service distribution requires an operation with a template URL");
         }
-        String[] parts = operation.getTemplate().split("\\{\\?", 2);
-        if (parts.length > 1) recordMigrationChange("query_expansion_removed", "URI template query expansion removed from the URL and represented by parameters");
-        return parts[0];
+        return new SourceTemplateModel(operation.getTemplate()).forHttpExport();
     }
 
     private static boolean isPathParameter(String template, String variable) {
@@ -233,17 +280,23 @@ public class MigrationExecution {
         final String base;
         final Map<String, List<String>> fixed = new LinkedHashMap<>();
         final Set<String> compositeVariables = new LinkedHashSet<>();
+        final Map<String, String> compositeQueries = new LinkedHashMap<>();
+        final Set<String> unsupportedFilters = new LinkedHashSet<>();
         final Map<String, String> queryVariables = new LinkedHashMap<>();
         final List<String> providerQuery = new ArrayList<>();
 
         OgcTemplate(String template) {
             if (template == null || template.isBlank()) throw new IllegalArgumentException("Missing OGC template");
-            Matcher expansion = Pattern.compile("\\{[?&]([^{}]*)}").matcher(template);
-            while (expansion.find()) for (String variable : expansion.group(1).split(",")) {
-                String name = variable.trim();
-                if (!name.isEmpty()) queryVariables.put(name.toLowerCase(java.util.Locale.ROOT), name);
+            SourceTemplateModel model = new SourceTemplateModel(template);
+            for (SourceTemplateModel.Expression expression : model.expressions()) {
+                if (!expression.isQueryExpansion()) continue;
+                for (String variable : expression.body().split(",")) {
+                    String name = variable.trim();
+                    if (!name.isEmpty() && queryVariables.putIfAbsent(name.toLowerCase(java.util.Locale.ROOT), name) != null)
+                        throw new IllegalArgumentException("Repeated OGC query variable: " + name);
+                }
             }
-            String cleaned = expansion.replaceAll("");
+            String cleaned = model.withoutQueryExpansions();
             int hash = cleaned.indexOf('#');
             if (hash >= 0) cleaned = cleaned.substring(0, hash);
             int start = cleaned.indexOf('?');
@@ -256,11 +309,21 @@ public class MigrationExecution {
                 int equals = pair.indexOf('=');
                 String key = URLDecoder.decode(equals < 0 ? pair : pair.substring(0, equals), StandardCharsets.UTF_8);
                 String value = equals < 0 ? "" : pair.substring(equals + 1);
-                if (value.contains("{") || value.contains("}")) {
+                String decodedFilter = key.equalsIgnoreCase("CQL_FILTER") || key.equalsIgnoreCase("FILTER")
+                        ? URLDecoder.decode(value, StandardCharsets.UTF_8) : value;
+                if (value.contains("{") || value.contains("}") || decodedFilter.contains("{") || decodedFilter.contains("}")) {
                     Matcher composite = Pattern.compile("^\\{([^{}]+)}$").matcher(value);
                     if (!composite.matches()) {
-                        if (!key.equalsIgnoreCase("CQL_FILTER") && !key.equalsIgnoreCase("FILTER")) throw new IllegalArgumentException("Unsupported OGC query expression: " + key);
-                        recordMigrationChange("ogc_filter_review", key + " expression omitted from the draft and requires manual reconstruction: " + value);
+                        if (key.equalsIgnoreCase("CQL_FILTER") || key.equalsIgnoreCase("FILTER")) {
+                            if (key.equalsIgnoreCase("CQL_FILTER") && isPotentialCqlBbox(decodedFilter)) {
+                                if (compositeQueries.putIfAbsent(key, value) != null) throw new IllegalArgumentException("Repeated composite query: " + key);
+                            } else {
+                                unsupportedFilters.add(key);
+                                recordMigrationChange("ogc_filter_review", key + " expression requires manual reconstruction");
+                            }
+                        } else {
+                            if (compositeQueries.putIfAbsent(key, value) != null) throw new IllegalArgumentException("Repeated composite query: " + key);
+                        }
                         continue;
                     }
                     String[] variables = composite.group(1).split(",");
@@ -270,8 +333,10 @@ public class MigrationExecution {
                         if (previous != null && !previous.equalsIgnoreCase(key)) throw new IllegalArgumentException("Ambiguous OGC query variable: " + variable);
                     } else {
                         for (String variable : variables) compositeVariables.add(variable.trim().toLowerCase(java.util.Locale.ROOT));
+                        if (compositeQueries.putIfAbsent(key, value) != null) throw new IllegalArgumentException("Repeated composite query: " + key);
                         if (key.equalsIgnoreCase("FILTER") || key.equalsIgnoreCase("CQL_FILTER")) {
-                            recordMigrationChange("ogc_filter_review", key + " expression omitted from the draft and requires manual reconstruction: " + value);
+                            unsupportedFilters.add(key);
+                            recordMigrationChange("ogc_filter_review", key + " expression requires manual reconstruction");
                         }
                     }
                     continue;
@@ -299,6 +364,21 @@ public class MigrationExecution {
             }
             return base + (retained.isEmpty() ? "" : "?" + String.join("&", retained));
         }
+    }
+
+    static boolean isSafeCqlBbox(String expression) {
+        String variable = "[A-Za-z_][A-Za-z0-9_]*";
+        String group = "\\{" + variable + "(?:\\s*,\\s*" + variable + "){3}}";
+        String separate = "\\{" + variable + "}(?:\\s*,\\s*\\{" + variable + "}){3}";
+        String number = "[+-]?[0-9]+(?:\\.[0-9]+)?(?:e[+-]?[0-9]+)?";
+        String fixedString = "'(?:[^'\\\\{}\\p{Cntrl}]|'')*'";
+        String predicate = "(?:\\s+AND\\s+[A-Za-z_][A-Za-z0-9_.:]*\\s*(?:=|<>|<=|>=|<|>)\\s*(?:" + number + "|TRUE|FALSE|\\{" + variable + "}|'\\{" + variable + "}'|" + fixedString + "))*";
+        return expression.matches("(?i)^BBOX\\(\\s*[A-Za-z_][A-Za-z0-9_.:]*\\s*,\\s*(?:" + group + "|" + separate + ")\\s*\\)" + predicate + "$");
+    }
+
+    static boolean isPotentialCqlBbox(String expression) {
+        String withLiteralGeometry = expression.replaceFirst("(?i)^(BBOX\\(\\s*)\\{[A-Za-z_][A-Za-z0-9_]*}", "$1geometry");
+        return isSafeCqlBbox(withLiteralGeometry);
     }
 
     static String ogcValue(OgcTemplate template, List<Mapping> mappings, String... names) {
@@ -345,6 +425,81 @@ public class MigrationExecution {
 
     static JsonObject buildOgcService(String type, String source, List<Mapping> mappings) {
         OgcTemplate template = new OgcTemplate(source);
+        for (String name : List.of("filter", "cql_filter")) {
+            if (template.queryVariables.containsKey(name)) {
+                recordMigrationChange("ogc_filter_review", name + " query expansion requires manual reconstruction");
+                throw new IllegalArgumentException("OGC filter query expansion requires manual reconstruction: " + name);
+            }
+        }
+        for (Map.Entry<String, String> variable : template.queryVariables.entrySet()) {
+            String name = variable.getKey();
+            if ("WFS".equals(type) && (name.equalsIgnoreCase("bbox") || variable.getValue().equalsIgnoreCase("bbox"))) {
+                recordMigrationChange("query_variable_review", "WFS BBOX query expansion requires explicit reconstruction");
+                throw new IllegalArgumentException("WFS BBOX query expansion requires explicit reconstruction");
+            }
+            boolean reserved = "WFS".equals(type) ? isWfsReservedParameter(name) || isWfsReservedParameter(variable.getValue())
+                    : isOgcMapReservedParameter(name, "WMTS".equals(type)) || isOgcMapReservedParameter(variable.getValue(), "WMTS".equals(type));
+            if (!reserved && findMapping(mappings, name) == null) {
+                recordMigrationChange("query_variable_review", "OGC query expansion has no source mapping: " + name);
+                throw new IllegalArgumentException("OGC query expansion has no source mapping: " + name);
+            }
+        }
+        if (!template.unsupportedFilters.isEmpty()) {
+            throw new IllegalArgumentException("OGC filter requires manual reconstruction: " + String.join(", ", template.unsupportedFilters));
+        }
+        for (Map.Entry<String, String> entry : template.compositeQueries.entrySet()) {
+            if (!"CQL_FILTER".equalsIgnoreCase(entry.getKey())) continue;
+            if (!"WFS".equals(type)) throw new IllegalArgumentException("CQL_FILTER requires review for " + type);
+            String expression = URLDecoder.decode(entry.getValue(), StandardCharsets.UTF_8);
+            Matcher geometry = Pattern.compile("(?i)^(BBOX\\(\\s*)\\{([A-Za-z_][A-Za-z0-9_]*)}").matcher(expression);
+            if (geometry.find()) {
+                String variable = geometry.group(2);
+                Mapping mapping = uniqueMapping(mappings, variable);
+                String selected = mapping == null ? null : mapping.getDefaultValue();
+                if (mapping == null || !bool(mapping.getReadOnlyValue()) || bool(mapping.getMultipleValues())
+                        || selected == null || !selected.matches("[A-Za-z_][A-Za-z0-9_.:]*")
+                        || safe(mapping.getParamValue()).stream().anyMatch(value -> !selected.equals(value))
+                        || template.queryVariables.containsKey(variable.toLowerCase(java.util.Locale.ROOT))) {
+                    throw new IllegalArgumentException("CQL BBOX geometry must have one fixed, read-only identifier: " + variable);
+                }
+                expression = geometry.replaceFirst(Matcher.quoteReplacement(geometry.group(1) + selected));
+                if (!isSafeCqlBbox(expression)) throw new IllegalArgumentException("Unsupported CQL BBOX geometry expression");
+                entry.setValue(expression);
+                recordMigrationChange("cql_geometry_inlined", "Inlined a fixed, read-only CQL geometry mapping");
+            }
+            Set<String> roles = new LinkedHashSet<>();
+            int bboxEnd = expression.indexOf(')');
+            if (bboxEnd < 0) throw new IllegalArgumentException("Invalid CQL BBOX expression");
+            for (String name : compositeVariableNames(expression.substring(0, bboxEnd + 1))) {
+                Mapping mapping = findMapping(mappings, name);
+                String property = mapping == null || mapping.getProperty() == null ? "" : mapping.getProperty();
+                if (property.contains("west")) roles.add("MIN_LON");
+                else if (property.contains("east")) roles.add("MAX_LON");
+                else if (property.contains("south")) roles.add("MIN_LAT");
+                else if (property.contains("north")) roles.add("MAX_LAT");
+                else throw new IllegalArgumentException("CQL BBOX coordinate requires an unambiguous spatial role: " + name);
+            }
+            if (roles.size() != 4) throw new IllegalArgumentException("CQL BBOX requires four distinct spatial roles");
+            Matcher predicate = Pattern.compile("(?i)\\s+AND\\s+[A-Za-z_][A-Za-z0-9_.:]*\\s*(=|<>|<=|>=|<|>)\\s*(?:'\\{([A-Za-z_][A-Za-z0-9_]*)}'|\\{([A-Za-z_][A-Za-z0-9_]*)})").matcher(expression.substring(bboxEnd + 1));
+            while (predicate.find()) {
+                boolean quoted = predicate.group(2) != null;
+                String name = quoted ? predicate.group(2) : predicate.group(3);
+                Mapping mapping = uniqueMapping(mappings, name);
+                if (mapping == null || bool(mapping.getMultipleValues()))
+                    throw new IllegalArgumentException("CQL predicate requires a single-valued mapping: " + name);
+                String kind = parameterKind(mapping);
+                String property = mapping.getProperty() == null ? "" : mapping.getProperty();
+                if ((quoted && (!isExplicitStringRange(mapping) || !List.of("=", "<>").contains(predicate.group(1))))
+                        || (!quoted && !isNumericKind(kind) && !"BOOLEAN".equals(kind))
+                        || ("BOOLEAN".equals(kind) && !List.of("=", "<>").contains(predicate.group(1)))
+                        || List.of("west", "east", "south", "north", "startDate", "endDate").stream().anyMatch(property::contains))
+                    throw new IllegalArgumentException("CQL predicate requires a compatible explicit scalar mapping: " + name);
+                if (quoted && ((mapping.getDefaultValue() != null && !isSafeCqlString(mapping.getDefaultValue()))
+                        || safe(mapping.getParamValue()).stream().anyMatch(value -> value == null || !isSafeCqlString(value))))
+                    throw new IllegalArgumentException("CQL string mapping contains unsupported characters: " + name);
+            }
+            recordMigrationChange("cql_bbox_migrated", "Converted WFS CQL BBOX using four spatial roles in source order");
+        }
         String uriBase = template.base.replaceAll("\\{[A-Za-z0-9_.%-]+}", "placeholder");
         URI endpoint = URI.create(uriBase);
         if (endpoint.getHost() == null || !("http".equals(endpoint.getScheme()) || "https".equals(endpoint.getScheme())))
@@ -459,10 +614,15 @@ public class MigrationExecution {
         JsonArray result = new JsonArray();
         for (Mapping mapping : mappings) {
             String name = mapping.getVariable();
-            if (name == null || name.isBlank() || template.compositeVariables.contains(name.toLowerCase(java.util.Locale.ROOT))) continue;
+            if (name == null || name.isBlank()) continue;
+            boolean compositeChild = template.compositeQueries.entrySet().stream().anyMatch(entry ->
+                    supportsOgcComposite(type, entry.getKey())
+                    && compositeVariableNames(entry.getValue()).stream().anyMatch(variable -> variable.equalsIgnoreCase(name)));
+            if (compositeChild && template.queryVariables.containsKey(name.toLowerCase(java.util.Locale.ROOT)))
+                throw new IllegalArgumentException("Composite variable also used independently: " + name);
             if ("WFS".equals(type) ? isWfsReservedParameter(name) : isOgcMapReservedParameter(name, "WMTS".equals(type))) continue;
             boolean path = isPathParameter(template.base, name);
-            String queryName = template.queryVariables.get(name.toLowerCase(java.util.Locale.ROOT));
+            String queryName = compositeChild ? name : template.queryVariables.get(name.toLowerCase(java.util.Locale.ROOT));
             if (!path && queryName == null) {
                 recordMigrationChange("ogc_unused_mapping", "OGC mapping is not referenced by the template: " + name);
                 continue;
@@ -473,10 +633,23 @@ public class MigrationExecution {
             parameter.setName(path ? name : queryName);
             parameter.setLabel(mapping.getLabel() == null || mapping.getLabel().isBlank() ? name : mapping.getLabel());
             parameter.setKind(parameterKind(mapping));
+            if (isNumericKind(parameterKind(mapping))) {
+                parameter.setMinimum(nonBlank(mapping.getMinValue()));
+                parameter.setMaximum(nonBlank(mapping.getMaxValue()));
+            }
             parameter.setPosition(result.size());
             parameter.setLocation(path ? "PATH" : "QUERY");
             parameter.setRequired(bool(mapping.getRequired()));
             parameter.setReadOnly(bool(mapping.getReadOnlyValue()));
+            if (compositeChild && mapping.getProperty() != null) {
+                String property = mapping.getProperty();
+                if (property.contains("west")) parameter.setRole("MIN_LON");
+                if (property.contains("east")) parameter.setRole("MAX_LON");
+                if (property.contains("south")) parameter.setRole("MIN_LAT");
+                if (property.contains("north")) parameter.setRole("MAX_LAT");
+                if (property.contains("startDate")) parameter.setRole("START_DATE");
+                if (property.contains("endDate")) parameter.setRole("END_DATE");
+            }
             boolean multiple = bool(mapping.getMultipleValues());
             parameter.setMultipleValues(multiple);
             parameter.setExplode(multiple);
@@ -486,6 +659,30 @@ public class MigrationExecution {
             if (mapping.getValuePattern() != null && !mapping.getValuePattern().isBlank()) parameter.setPattern(mapping.getValuePattern());
             result.add(gson.toJsonTree(parameter));
         }
+        JsonObject holder = new JsonObject();
+        holder.add("parameters", result);
+        for (Map.Entry<String, String> entry : template.compositeQueries.entrySet()) {
+            if (supportsOgcComposite(type, entry.getKey())) {
+                Set<String> quoted = new LinkedHashSet<>();
+                if ("CQL_FILTER".equalsIgnoreCase(entry.getKey())) {
+                    Matcher strings = Pattern.compile("'\\{([A-Za-z_][A-Za-z0-9_]*)}'").matcher(URLDecoder.decode(entry.getValue(), StandardCharsets.UTF_8));
+                    while (strings.find()) quoted.add(strings.group(1));
+                }
+                migrateCompositeQuery(holder, template.base, entry.getKey(), entry.getValue(), quoted);
+            }
+        }
+        return holder.getAsJsonArray("parameters");
+    }
+
+    private static boolean supportsOgcComposite(String type, String key) {
+        if ("WFS".equals(type)) return "BBOX".equalsIgnoreCase(key) || "CQL_FILTER".equalsIgnoreCase(key) || !isWfsReservedParameter(key);
+        return !isOgcMapReservedParameter(key, "WMTS".equals(type));
+    }
+
+    private static List<String> compositeVariableNames(String expression) {
+        List<String> result = new ArrayList<>();
+        Matcher variables = Pattern.compile("\\{([^{}]+)}").matcher(URLDecoder.decode(expression, StandardCharsets.UTF_8));
+        while (variables.find()) for (String part : variables.group(1).split(",", -1)) result.add(part.trim());
         return result;
     }
 
@@ -493,7 +690,22 @@ public class MigrationExecution {
         String range = mapping.getRange();
         if (range == null) return "STRING";
         String normalized = range.trim().toLowerCase(java.util.Locale.ROOT);
-        return List.of("boolean", "bool", "xsd:boolean", "http://www.w3.org/2001/xmlschema#boolean", "https://www.w3.org/2001/xmlschema#boolean").contains(normalized) ? "BOOLEAN" : "STRING";
+        normalized = normalized.replaceFirst("^(?:xsd:|https?://www\\.w3\\.org/2001/xmlschema#)", "");
+        if (List.of("boolean", "bool").contains(normalized)) return "BOOLEAN";
+        if (List.of("integer", "int", "long").contains(normalized)) return "INTEGER";
+        if (List.of("number", "float", "double", "decimal").contains(normalized)) return "FLOAT";
+        return "STRING";
+    }
+
+    private static boolean isNumericKind(String kind) { return "INTEGER".equals(kind) || "FLOAT".equals(kind); }
+    private static String nonBlank(String value) { return value == null || value.isBlank() ? null : value; }
+    private static boolean isExplicitStringRange(Mapping mapping) {
+        if (mapping.getRange() == null) return false;
+        return mapping.getRange().trim().toLowerCase(java.util.Locale.ROOT)
+                .replaceFirst("^(?:xsd:|https?://www\\.w3\\.org/2001/xmlschema#)", "").equals("string");
+    }
+    private static boolean isSafeCqlString(String value) {
+        return value.codePoints().noneMatch(c -> c == '\\' || Character.isISOControl(c));
     }
 
     private static Mapping uniqueMapping(List<Mapping> mappings, String... names) {
@@ -559,7 +771,9 @@ public class MigrationExecution {
             JsonObject service = object.getAsJsonObject("web_service");
             try {
                 recordMigrationChange("web_service_checked", "Checked web service for distribution " + object.get("title"));
-                normalizeQueryPlaceholders(service);
+                if (!service.has("capabilities_url") || !service.has("type") || !List.of("WMS", "WMTS").contains(service.get("type").getAsString())) {
+                    normalizeQueryPlaceholders(service);
+                }
                 if (service.has("type") && service.has("capabilities_url")) {
                     String serviceType = service.get("type").getAsString();
                     if ("WMS".equals(serviceType) || "WMTS".equals(serviceType)) {
@@ -597,16 +811,21 @@ public class MigrationExecution {
 
     private static void normalizeIncompleteRoles(JsonObject service) {
         if (!service.has("parameters") || !service.get("parameters").isJsonArray()) return;
-        JsonArray parameters = service.getAsJsonArray("parameters");
+        List<JsonObject> parameters = new ArrayList<>();
+        for (JsonElement element : service.getAsJsonArray("parameters")) {
+            JsonObject parameter = element.getAsJsonObject();
+            parameters.add(parameter);
+            if (parameter.has("parameters") && parameter.get("parameters").isJsonArray()) {
+                for (JsonElement child : parameter.getAsJsonArray("parameters")) parameters.add(child.getAsJsonObject());
+            }
+        }
         for (List<String> roles : List.of(List.of("MIN_LON", "MIN_LAT", "MAX_LON", "MAX_LAT"), List.of("START_DATE", "END_DATE"))) {
             Set<String> seen = new LinkedHashSet<>();
-            for (JsonElement element : parameters) {
-                JsonObject parameter = element.getAsJsonObject();
+            for (JsonObject parameter : parameters) {
                 if (parameter.has("role") && roles.contains(parameter.get("role").getAsString())) seen.add(parameter.get("role").getAsString());
             }
             if (!seen.isEmpty() && seen.size() != roles.size()) {
-                for (JsonElement element : parameters) {
-                    JsonObject parameter = element.getAsJsonObject();
+                for (JsonObject parameter : parameters) {
                     if (parameter.has("role") && seen.contains(parameter.get("role").getAsString())) {
                         recordMigrationChange("incomplete_role_removed", "Removed incomplete role " + parameter.get("role").getAsString() + " from parameter " + parameter.get("name"));
                         parameter.remove("role");
@@ -674,9 +893,11 @@ public class MigrationExecution {
         String path = template.substring(0, separator);
         Matcher continuation = Pattern.compile("\\{&([^{}]+)}").matcher(template.substring(separator + 1));
         StringBuffer query = new StringBuffer();
+        Set<String> expandedVariables = new LinkedHashSet<>();
         while (continuation.find()) {
             for (String rawVariable : continuation.group(1).split(",", -1)) {
                 String variable = rawVariable.trim();
+                if (!expandedVariables.add(variable)) throw new IllegalArgumentException("Repeated query expansion variable: " + variable);
                 if (!variable.matches("[A-Za-z0-9_.%-]+") || path.contains("{" + variable + "}")) {
                     throw new IllegalArgumentException("Unsupported query template variable: " + variable);
                 }
@@ -691,8 +912,8 @@ public class MigrationExecution {
                     }
                 }
                 if (found == null) {
-                    log.warn("Omitting undefined optional query template variable {}", variable);
-                    recordMigrationChange("query_variable_removed", "Undefined optional query variable: " + variable);
+                    recordMigrationChange("query_variable_review", "Query expansion has no source mapping: " + variable);
+                    throw new IllegalArgumentException("Query expansion has no source mapping: " + variable);
                 } else {
                     found.addProperty("location", "QUERY");
                     recordMigrationChange("query_variable_migrated", "Migrated query variable: " + variable);
@@ -707,9 +928,15 @@ public class MigrationExecution {
             int equals = pair.indexOf('=');
             String value = equals < 0 ? "" : pair.substring(equals + 1);
             Matcher match = placeholder.matcher(value);
-            if (match.matches() && match.group(1).contains(",")) {
-                log.warn("Removing unsupported composite query placeholder {}", URLDecoder.decode(pair.substring(0, equals), StandardCharsets.UTF_8));
-                recordMigrationChange("composite_query_removed", "Removed query expression: " + pair);
+            if ((match.matches() && match.group(1).contains(",")) || (!match.matches() && (value.contains("{") || value.contains("}")))) {
+                if (equals < 0) throw new IllegalArgumentException("Composite query has no name: " + pair);
+                String key = URLDecoder.decode(pair.substring(0, equals), StandardCharsets.UTF_8);
+                Matcher referenced = Pattern.compile("\\{([^{}]+)}").matcher(value);
+                while (referenced.find()) for (String part : referenced.group(1).split(",")) {
+                    if (expandedVariables.contains(part.trim()))
+                        throw new IllegalArgumentException("Composite variable also used independently: " + part.trim());
+                }
+                migrateCompositeQuery(service, path, key, value);
                 continue;
             }
             if (!match.matches()) {
@@ -771,6 +998,82 @@ public class MigrationExecution {
         service.addProperty(field, path);
     }
 
+    static void migrateCompositeQuery(JsonObject service, String path, String key, String encoded) {
+        migrateCompositeQuery(service, path, key, encoded, Set.of());
+    }
+
+    private static void migrateCompositeQuery(JsonObject service, String path, String key, String encoded, Set<String> cqlStrings) {
+        if (key.isBlank() || !service.has("parameters") || !service.get("parameters").isJsonArray())
+            throw new IllegalArgumentException("Composite query requires a name and parameter mappings: " + key);
+        JsonArray parameters = service.getAsJsonArray("parameters");
+        String expression = URLDecoder.decode(encoded, StandardCharsets.UTF_8);
+        Matcher variables = Pattern.compile("\\{([^{}]+)}").matcher(expression);
+        List<String> names = new ArrayList<>();
+        StringBuffer template = new StringBuffer();
+        while (variables.find()) {
+            List<String> references = new ArrayList<>();
+            for (String part : variables.group(1).split(",", -1)) {
+                String name = part.trim();
+                if (!name.matches("[A-Za-z_][A-Za-z0-9_]*") || names.contains(name) || path.contains("{" + name + "}"))
+                    throw new IllegalArgumentException("Unsupported or repeated composite variable: " + name);
+                names.add(name);
+                references.add("{{." + name + "}}");
+            }
+            variables.appendReplacement(template, Matcher.quoteReplacement(String.join(",", references)));
+        }
+        variables.appendTail(template);
+        if (names.size() < 1 || template.toString().replaceAll("\\{\\{\\.[A-Za-z_][A-Za-z0-9_]*}}", "").matches(".*[{}].*"))
+            throw new IllegalArgumentException("Unsupported composite query expression: " + key);
+        JsonArray children = new JsonArray();
+        List<JsonObject> consumed = new ArrayList<>();
+        boolean required = false;
+        int position = Integer.MAX_VALUE;
+        for (String name : names) {
+            JsonObject found = null;
+            for (JsonElement element : parameters) {
+                JsonObject parameter = element.getAsJsonObject();
+                if (parameter.has("name") && name.equals(parameter.get("name").getAsString())) {
+                    if (found != null) throw new IllegalArgumentException("Ambiguous composite parameter: " + name);
+                    found = parameter;
+                }
+            }
+            if (found == null) throw new IllegalArgumentException("Missing composite parameter: " + name);
+            if (found.has("multiple_values") && found.get("multiple_values").getAsBoolean())
+                throw new IllegalArgumentException("Composite child cannot have multiple values: " + name);
+            if (found.has("location") && !"QUERY".equals(found.get("location").getAsString()))
+                throw new IllegalArgumentException("Composite child is not a query parameter: " + name);
+            required |= found.has("required") && found.get("required").getAsBoolean();
+            if (found.has("position")) position = Math.min(position, found.get("position").getAsInt());
+            JsonObject child = found.deepCopy();
+            child.remove("location"); child.remove("explode"); child.remove("multiple_values");
+            child.addProperty("position", children.size());
+            children.add(child);
+            consumed.add(found);
+        }
+        for (JsonElement element : parameters) {
+            JsonObject parameter = element.getAsJsonObject();
+            if (!consumed.contains(parameter) && parameter.has("name") && key.equals(parameter.get("name").getAsString()))
+                throw new IllegalArgumentException("Composite query conflicts with parameter: " + key);
+        }
+        JsonArray result = new JsonArray();
+        for (JsonElement element : parameters) if (!consumed.contains(element.getAsJsonObject())) result.add(element);
+        JsonObject parent = new JsonObject();
+        parent.addProperty("name", key); parent.addProperty("label", key); parent.addProperty("kind", "TEMPLATE");
+        parent.addProperty("position", position == Integer.MAX_VALUE ? result.size() : position);
+        parent.addProperty("location", "QUERY"); parent.addProperty("required", required);
+        parent.addProperty("read_only", false); parent.addProperty("explode", false);
+        String resultTemplate = template.toString();
+        for (String name : cqlStrings) {
+            String quoted = "'{{." + name + "}}'";
+            if (!resultTemplate.contains(quoted)) throw new IllegalArgumentException("CQL string placeholder was not found: " + name);
+            resultTemplate = resultTemplate.replace(quoted, "{{cqlString ." + name + "}}");
+        }
+        parent.addProperty("template", resultTemplate); parent.add("parameters", children);
+        result.add(parent);
+        service.add("parameters", result);
+        recordMigrationChange("composite_query_migrated", "Migrated composite query parameter: " + key);
+    }
+
     private static void normalizeParameterArray(JsonArray parameters) {
         for (JsonElement element : parameters) {
             if (!element.isJsonObject()) continue;
@@ -813,6 +1116,21 @@ public class MigrationExecution {
             boolean dynamicCoordinate = List.of("LONGITUDE", "LATITUDE").contains(role);
             boolean coordinate = dynamicCoordinate || List.of("MIN_LON", "MAX_LON", "MIN_LAT", "MAX_LAT").contains(role);
             boolean date = List.of("START_DATE", "END_DATE").contains(role);
+            boolean numeric = !coordinate && !date && parameter.has("kind") && isNumericKind(parameter.get("kind").getAsString());
+            if (numeric) {
+                String kind = parameter.get("kind").getAsString();
+                if (parameter.has("pattern") && !parameter.get("pattern").getAsString().isBlank())
+                    throw new IllegalArgumentException("Numeric pattern requires manual review: " + parameter.get("name"));
+                parameter.remove("pattern");
+                for (String field : List.of("minimum", "maximum")) {
+                    if (parameter.has(field)) parameter.addProperty(field, parseNumericValue(parameter.get(field).getAsString(), kind));
+                }
+                if (parameter.has("default")) {
+                    JsonArray values = new JsonArray();
+                    for (JsonElement value : parameter.getAsJsonArray("default")) values.add(parseNumericValue(value.getAsString(), kind));
+                    parameter.add("default", values);
+                }
+            }
             if (!date && !coordinate && parameter.has("pattern")) {
                 String pattern = parameter.get("pattern").getAsString();
                 if (pattern.equals("YYYYMMDD")) parameter.addProperty("pattern", "^[0-9]{8}$");
@@ -831,6 +1149,9 @@ public class MigrationExecution {
                 }
                 parameter.addProperty("kind", "FLOAT");
                 parameter.remove("pattern");
+                for (String field : List.of("minimum", "maximum")) {
+                    if (parameter.has(field)) parameter.addProperty(field, parseNumericValue(parameter.get(field).getAsString(), "FLOAT"));
+                }
                 if (parameter.has("default")) {
                     JsonArray values = new JsonArray();
                     for (JsonElement value : parameter.getAsJsonArray("default")) {
@@ -869,7 +1190,8 @@ public class MigrationExecution {
                             continue;
                         }
                         JsonObject option = new JsonObject();
-                        option.add("value", coordinate ? new JsonPrimitive(new BigDecimal(value.getAsString())) : value.deepCopy());
+                        option.add("value", coordinate ? new JsonPrimitive(new BigDecimal(value.getAsString()))
+                                : numeric ? new JsonPrimitive(parseNumericValue(value.getAsString(), parameter.get("kind").getAsString())) : value.deepCopy());
                         options.add(option);
                     } else {
                         options.add(value.deepCopy());
@@ -912,6 +1234,19 @@ public class MigrationExecution {
         if ("true".equalsIgnoreCase(value)) return true;
         if ("false".equalsIgnoreCase(value)) return false;
         throw new IllegalArgumentException("Invalid boolean value: " + value);
+    }
+
+    private static Number parseNumericValue(String value, String kind) {
+        try {
+            BigDecimal number = new BigDecimal(value.trim());
+            if ("INTEGER".equals(kind)) return number.longValueExact();
+            double converted = number.doubleValue();
+            if (!Double.isFinite(converted) || BigDecimal.valueOf(converted).compareTo(number) != 0)
+                throw new ArithmeticException("value is not exactly representable");
+            return BigDecimal.valueOf(converted);
+        } catch (NumberFormatException | ArithmeticException e) {
+            throw new IllegalArgumentException("Numeric value cannot be represented as " + kind);
+        }
     }
 
     static void recordSourceCategory(LinkedEntity reference, Category category) {
@@ -1063,6 +1398,7 @@ public class MigrationExecution {
                 }
             }
             rd.visibleOn = visibleOn(rd.mappings, rd.operation == null ? null : rd.operation.getReturns(), null);
+            recordOperationAudit(rd.operation, rd.mappings);
             out.add(rd);
         }
         return out;
@@ -1306,6 +1642,7 @@ public class MigrationExecution {
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
                         parameter.setKind(parameterKind(mapping1));
+                        if (isNumericKind(parameterKind(mapping1))) { parameter.setMinimum(nonBlank(mapping1.getMinValue())); parameter.setMaximum(nonBlank(mapping1.getMaxValue())); }
                         parameters.add(parameter);
                         position++;
                     }
@@ -1420,6 +1757,7 @@ public class MigrationExecution {
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
                         parameter.setKind(parameterKind(mapping1));
+                        if (isNumericKind(parameterKind(mapping1))) { parameter.setMinimum(nonBlank(mapping1.getMinValue())); parameter.setMaximum(nonBlank(mapping1.getMaxValue())); }
                         parameters.add(parameter);
                         position++;
                     }
@@ -1554,6 +1892,7 @@ public class MigrationExecution {
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
                         parameter.setKind(parameterKind(mapping1));
+                        if (isNumericKind(parameterKind(mapping1))) { parameter.setMinimum(nonBlank(mapping1.getMinValue())); parameter.setMaximum(nonBlank(mapping1.getMaxValue())); }
                         mapParameters.add(parameter);
                         position++;
                     }
@@ -1706,6 +2045,7 @@ public class MigrationExecution {
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
                         parameter.setKind(parameterKind(mapping1));
+                        if (isNumericKind(parameterKind(mapping1))) { parameter.setMinimum(nonBlank(mapping1.getMinValue())); parameter.setMaximum(nonBlank(mapping1.getMaxValue())); }
                         mapParameters.add(parameter);
                         position++;
                     }
@@ -1852,6 +2192,7 @@ public class MigrationExecution {
                             parameter.setLocation("PATH");
                         else parameter.setLocation("QUERY");
                         parameter.setKind(parameterKind(mapping1));
+                        if (isNumericKind(parameterKind(mapping1))) { parameter.setMinimum(nonBlank(mapping1.getMinValue())); parameter.setMaximum(nonBlank(mapping1.getMaxValue())); }
                         mapParameters.add(parameter);
                         position++;
                     }

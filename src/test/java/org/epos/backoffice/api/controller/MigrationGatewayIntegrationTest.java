@@ -42,6 +42,32 @@ class MigrationGatewayIntegrationTest {
         return result;
     }
 
+    private Mapping coordinate(String name, String value, String property) {
+        Mapping result = mapping(name, value);
+        result.setProperty(property);
+        return result;
+    }
+
+    private Mapping fixedGeometry() {
+        Mapping result = mapping("geometry_name", "geometry", "geometry");
+        result.setReadOnlyValue("true");
+        return result;
+    }
+
+    private Mapping numericThreshold() {
+        Mapping result = mapping("threshold", "0.25", "0.25", "0.5");
+        result.setRange("xsd:double");
+        result.setMinValue("0");
+        result.setMaxValue("1");
+        return result;
+    }
+
+    private Mapping typedValue(String name, String value, String range) {
+        Mapping result = mapping(name, value);
+        result.setRange(range);
+        return result;
+    }
+
     @Test
     void createsMixedGeographicDatasetFromMigratedConfigurations() throws Exception {
         HttpResponse<String> concepts = request("GET", "/concepts", null);
@@ -67,11 +93,17 @@ class MigrationGatewayIntegrationTest {
                 "https://provider.invalid/wmts{?service,request,layer,tilematrixset}",
                 List.of(mapping("service", "WMTS"), mapping("layer", "imagery"))));
         addDistribution(distributions, "WFS", MigrationExecution.buildOgcService("WFS",
-                "https://provider.invalid/ows{?outputFormat}&service=WFS&version=2.0.0&request=GetFeature&typeNames=ns:features&filter=bbox({minx},{maxx})",
-                List.of(mapping("outputFormat", "json", "json", "csv"))));
+                "https://provider.invalid/ows{?outputFormat,threshold}&service=WFS&version=2.0.0&request=GetFeature&typeNames=ns:features&CQL_FILTER=BBOX({geometry_name},{west,south,east,north})%20AND%20magnitude%3E%3D{score}%20AND%20active%3D{enabled}%20AND%20country%3D%27{country}%27%20AND%20owner%3D%27O%27%27Brien%27",
+                List.of(mapping("outputFormat", "json", "json", "csv"), numericThreshold(), fixedGeometry(), coordinate("west", "-10", "schema:west"),
+                        coordinate("south", "20", "schema:south"), coordinate("east", "10", "schema:east"), coordinate("north", "30", "schema:north"),
+                        typedValue("score", "2.5", "xsd:double"), typedValue("enabled", "true", "xsd:boolean"), typedValue("country", "O'Brien", "xsd:string"))));
         addDistribution(distributions, "HTTP", JsonParser.parseString("""
-                {"type":"HTTP","template_url":"https://provider.invalid/api?fixed=1","method":"GET","format":"application/json",
-                 "parameters":[{"name":"start","label":"Start","kind":"STRING","location":"QUERY","role":"START_DATE","pattern":"YYYYMMDD","default":["19821001"],"position":0,"required":false,"read_only":false,"multiple_values":false,"explode":false}]}
+                {"type":"HTTP","template_url":"https://provider.invalid/api?fixed=1&bbox={south,west,north,east}","method":"GET","format":"application/json",
+                 "parameters":[{"name":"start","label":"Start","kind":"STRING","location":"QUERY","role":"START_DATE","pattern":"YYYYMMDD","default":["19821001"],"position":0,"required":false,"read_only":false,"multiple_values":false,"explode":false},
+                 {"name":"south","label":"South","kind":"STRING","location":"QUERY","role":"MIN_LAT","default":["1"],"position":1,"required":true,"read_only":false,"multiple_values":false,"explode":false},
+                 {"name":"west","label":"West","kind":"STRING","location":"QUERY","role":"MIN_LON","default":["2"],"position":2,"required":true,"read_only":false,"multiple_values":false,"explode":false},
+                 {"name":"north","label":"North","kind":"STRING","location":"QUERY","role":"MAX_LAT","default":["3"],"position":3,"required":true,"read_only":false,"multiple_values":false,"explode":false},
+                 {"name":"east","label":"East","kind":"STRING","location":"QUERY","role":"MAX_LON","default":["4"],"position":4,"required":true,"read_only":false,"multiple_values":false,"explode":false}]}
                 """).getAsJsonObject());
         JsonObject metadata = new JsonObject();
         metadata.addProperty("title", "Migration OGC integration " + UUID.randomUUID());
@@ -91,8 +123,45 @@ class MigrationGatewayIntegrationTest {
         assertEquals(200, detail.statusCode(), detail.body());
         JsonArray stored = JsonParser.parseString(detail.body()).getAsJsonObject().getAsJsonObject("metadata").getAsJsonArray("distributions");
         Set<String> types = new HashSet<>();
-        for (var distribution : stored) types.add(distribution.getAsJsonObject().getAsJsonObject("web_service").get("type").getAsString());
+        boolean foundBbox = false;
+        boolean foundCql = false;
+        boolean foundThreshold = false;
+        for (var distribution : stored) {
+            JsonObject service = distribution.getAsJsonObject().getAsJsonObject("web_service");
+            types.add(service.get("type").getAsString());
+            if ("WFS".equals(service.get("type").getAsString())) {
+                for (var entry : service.getAsJsonArray("parameters")) {
+                    JsonObject parameter = entry.getAsJsonObject();
+                    if ("CQL_FILTER".equals(parameter.get("name").getAsString())) {
+                        assertEquals("TEMPLATE", parameter.get("kind").getAsString());
+                        assertEquals("BBOX(geometry,{{.west}},{{.south}},{{.east}},{{.north}}) AND magnitude>={{.score}} AND active={{.enabled}} AND country={{cqlString .country}} AND owner='O''Brien'", parameter.get("template").getAsString());
+                        assertEquals(7, parameter.getAsJsonArray("parameters").size());
+                        foundCql = true;
+                    }
+                    if ("threshold".equals(parameter.get("name").getAsString())) {
+                        assertEquals("FLOAT", parameter.get("kind").getAsString());
+                        assertEquals(0.0, parameter.get("minimum").getAsDouble());
+                        assertEquals(1.0, parameter.get("maximum").getAsDouble());
+                        foundThreshold = true;
+                    }
+                }
+            }
+            if ("HTTP".equals(service.get("type").getAsString())) {
+                for (var entry : service.getAsJsonArray("parameters")) {
+                    JsonObject parameter = entry.getAsJsonObject();
+                    if ("bbox".equals(parameter.get("name").getAsString())) {
+                        assertEquals("TEMPLATE", parameter.get("kind").getAsString());
+                        assertEquals("{{.south}},{{.west}},{{.north}},{{.east}}", parameter.get("template").getAsString());
+                        assertEquals(4, parameter.getAsJsonArray("parameters").size());
+                        foundBbox = true;
+                    }
+                }
+            }
+        }
         assertEquals(Set.of("WMS", "WMTS", "WFS", "HTTP"), types);
+        assertEquals(true, foundBbox);
+        assertEquals(true, foundCql);
+        assertEquals(true, foundThreshold);
     }
 
     private void addDistribution(JsonArray distributions, String type, JsonObject service) {

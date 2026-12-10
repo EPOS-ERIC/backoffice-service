@@ -401,6 +401,12 @@ public class DynamicDatasetExport implements Serializable {
         @JsonProperty("pattern")
         @SerializedName("pattern")
         private String pattern;
+        @JsonProperty("minimum")
+        @SerializedName("minimum")
+        private String minimum;
+        @JsonProperty("maximum")
+        @SerializedName("maximum")
+        private String maximum;
 
         public BodyParameter() {
         }
@@ -443,6 +449,8 @@ public class DynamicDatasetExport implements Serializable {
 
         public String getPattern() { return pattern; }
         public void setPattern(String pattern) { this.pattern = pattern; }
+        public void setMinimum(String minimum) { this.minimum = minimum; }
+        public void setMaximum(String maximum) { this.maximum = maximum; }
     }
 
     // ------------------------------------------------------------------
