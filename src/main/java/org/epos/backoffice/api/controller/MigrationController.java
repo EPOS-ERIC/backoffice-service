@@ -8,6 +8,7 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import jakarta.servlet.http.HttpServletRequest;
 import org.epos.backoffice.api.util.MigrationExecution;
+import org.epos.backoffice.api.util.MigrationUrlNormalizer;
 import org.epos.eposdatamodel.User;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,8 +87,10 @@ public class MigrationController implements ApiDocTag{
         MigrationExecution.beginMigrationDebug();
         JsonObject payload;
         JsonArray events;
+        int normalizedUrls;
         try {
             payload = export.get();
+            normalizedUrls = MigrationUrlNormalizer.normalize(payload);
         } catch (IllegalArgumentException e) {
             events = MigrationExecution.endMigrationDebug();
             JsonObject debug = new JsonObject();
@@ -116,6 +119,12 @@ public class MigrationController implements ApiDocTag{
         }
         events = MigrationExecution.endMigrationDebug();
         if (payload == null || payload.isEmpty()) return toJsonResponse(payload);
+        if (normalizedUrls > 0) {
+            JsonObject event = new JsonObject();
+            event.addProperty("action", "migration_urls_https");
+            event.addProperty("changed_values", normalizedUrls);
+            events.add(event);
+        }
         JsonObject debug = new JsonObject();
         debug.addProperty("instanceid", instanceId);
         debug.addProperty("type", type);
