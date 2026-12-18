@@ -11,6 +11,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MigrationDraftParameterTest {
     @Test
@@ -536,7 +537,7 @@ class MigrationDraftParameterTest {
         }
     }
     @Test
-    void recordsFallbackAndRejectsIncompleteWmsDistributionForReview() {
+    void recordsFallbackAndPreservesIncompleteWmsDistribution() {
         MigrationExecution.beginMigrationDebug();
         JsonObject payload = JsonParser.parseString("""
                 {"metadata":{"distributions":[
@@ -546,10 +547,62 @@ class MigrationDraftParameterTest {
                 """).getAsJsonObject();
         try {
             assertEquals("Name", MigrationExecution.descriptionOrName("", "Name"));
-            assertThrows(IllegalArgumentException.class, () -> MigrationExecution.normalizeDraftParameters(payload));
+            MigrationExecution.normalizeDraftParameters(payload, true);
+            var remaining = payload.getAsJsonObject("metadata").getAsJsonArray("distributions");
+            assertEquals(2, remaining.size());
+            assertEquals("https://placeholder.invalid/distribution", remaining.get(0).getAsJsonObject().getAsJsonObject("downloadable_file").get("url").getAsString());
             var events = MigrationExecution.endMigrationDebug();
             assertEquals("description_fallback", events.get(0).getAsJsonObject().get("action").getAsString());
-            assertEquals("distribution_review_required", events.get(2).getAsJsonObject().get("action").getAsString());
+            assertEquals("distribution_placeholder", events.get(2).getAsJsonObject().get("action").getAsString());
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
+    }
+    @Test
+    void rejectsDatasetWhenEveryDistributionFailsNormalization() {
+        JsonObject payload = JsonParser.parseString("""
+                {"metadata":{"distributions":[{"title":"bad","web_service":{
+                  "type":"HTTP","template_url":"https://example.org/api{?invalid*}","parameters":[]
+                }}]}}
+                """).getAsJsonObject();
+        assertThrows(IllegalArgumentException.class, () -> MigrationExecution.normalizeDraftParameters(payload));
+        MigrationExecution.normalizeDraftParameters(payload, true);
+        var fallback = payload.getAsJsonObject("metadata").getAsJsonArray("distributions").get(0).getAsJsonObject();
+        assertEquals("DOWNLOADABLE_FILE", fallback.get("type").getAsString());
+        assertEquals("https://placeholder.invalid/distribution", fallback.getAsJsonObject("downloadable_file").get("url").getAsString());
+    }
+    @Test
+    void retainsValidDistributionWhenHttpTemplateCannotBeConverted() {
+        JsonObject payload = JsonParser.parseString("""
+                {"metadata":{"distributions":[
+                  {"title":"invalid","web_service":{"type":"HTTP","template_url":"https://example.org/api{?invalid*}","parameters":[]}},
+                  {"title":"file","downloadable_file":{"url":"https://example.org/file"}}
+                ]}}
+                """).getAsJsonObject();
+        MigrationExecution.beginMigrationDebug();
+        try {
+            MigrationExecution.normalizeDraftParameters(payload, true);
+            var remaining = payload.getAsJsonObject("metadata").getAsJsonArray("distributions");
+            assertEquals(2, remaining.size());
+            assertEquals("https://placeholder.invalid/distribution", remaining.get(0).getAsJsonObject().getAsJsonObject("downloadable_file").get("url").getAsString());
+            var events = MigrationExecution.endMigrationDebug();
+            assertTrue(events.toString().contains("Unsupported query template variable"));
+        } finally {
+            MigrationExecution.endMigrationDebug();
+        }
+    }
+    @Test
+    void deduplicatesRepeatedQueryExpansionVariables() {
+        JsonObject service = JsonParser.parseString("""
+                {"type":"HTTP","template_url":"https://example.org/api{?format_type,format_type}",
+                 "parameters":[{"name":"format_type","kind":"STRING"}]}
+                """).getAsJsonObject();
+        MigrationExecution.beginMigrationDebug();
+        try {
+            MigrationExecution.normalizeQueryPlaceholders(service);
+            assertEquals("https://example.org/api", service.get("template_url").getAsString());
+            assertEquals("QUERY", service.getAsJsonArray("parameters").get(0).getAsJsonObject().get("location").getAsString());
+            assertTrue(MigrationExecution.endMigrationDebug().toString().contains("duplicate_query_variable_omitted"));
         } finally {
             MigrationExecution.endMigrationDebug();
         }
@@ -661,7 +714,8 @@ class MigrationDraftParameterTest {
         JsonObject repeated = JsonParser.parseString("""
                 {"type":"HTTP","template_url":"https://example.org/api?{&a}{&a}","parameters":[{"name":"a","location":"QUERY"}]}
                 """).getAsJsonObject();
-        assertThrows(IllegalArgumentException.class, () -> MigrationExecution.normalizeQueryPlaceholders(repeated));
+        MigrationExecution.normalizeQueryPlaceholders(repeated);
+        assertEquals("https://example.org/api", repeated.get("template_url").getAsString());
     }
     @Test
     void retainsStructuredQueryNamesWithExplicitMapping() {

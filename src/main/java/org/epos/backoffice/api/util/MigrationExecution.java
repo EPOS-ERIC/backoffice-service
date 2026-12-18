@@ -63,6 +63,20 @@ public class MigrationExecution {
         }
     }
 
+    private static JsonObject placeholderDistribution(String title, String description, String sourceId, String reason) {
+        String safeTitle = title == null || title.isBlank() ? "Distribution requiring review" : title;
+        JsonObject result = new JsonObject();
+        result.addProperty("title", safeTitle);
+        result.addProperty("description", description == null || description.isBlank() ? safeTitle : description);
+        result.addProperty("type", "DOWNLOADABLE_FILE");
+        JsonObject file = new JsonObject();
+        file.addProperty("url", "https://placeholder.invalid/distribution");
+        file.addProperty("format", "application/octet-stream");
+        result.add("downloadable_file", file);
+        recordMigrationChange("distribution_placeholder", "Distribution " + sourceId + " (" + safeTitle + "): " + reason);
+        return result;
+    }
+
     // Record source structure without copying query literals, defaults or credentials into debug output.
     static void recordOperationAudit(Operation operation, List<Mapping> mappings) {
         JsonArray events = migrationDebug.get();
@@ -765,6 +779,10 @@ public class MigrationExecution {
     // Legacy mappings carry a property URI and string enum values. The draft API
     // represents the former as a role and expects enum options as objects.
     static void normalizeDraftParameters(JsonObject item) {
+        normalizeDraftParameters(item, false);
+    }
+
+    static void normalizeDraftParameters(JsonObject item, boolean allowPlaceholder) {
         JsonObject metadata = item.has("metadata") && item.get("metadata").isJsonObject()
                 ? item.getAsJsonObject("metadata") : null;
         if (metadata == null || !metadata.has("distributions") || !metadata.get("distributions").isJsonArray()) return;
@@ -811,10 +829,11 @@ public class MigrationExecution {
                 }
                 retained.add(distribution);
             } catch (IllegalArgumentException e) {
+                if (!allowPlaceholder) throw e;
                 String kind = service.has("type") ? service.get("type").getAsString() : "";
-                if (!List.of("WMS", "WMTS", "WFS").contains(kind)) throw e;
-                recordMigrationChange("distribution_review_required", kind + " distribution requires manual completion: " + e.getMessage());
-                throw new IllegalArgumentException(kind + " distribution requires manual completion: " + e.getMessage(), e);
+                String title = object.has("title") && !object.get("title").isJsonNull() ? object.get("title").getAsString() : null;
+                String description = object.has("description") && !object.get("description").isJsonNull() ? object.get("description").getAsString() : null;
+                retained.add(placeholderDistribution(title, description, "unknown", kind + ": " + e.getMessage()));
             }
         }
         metadata.add("distributions", retained);
@@ -911,7 +930,10 @@ public class MigrationExecution {
             query.append(template, cursor, continuation.start());
             for (String rawVariable : continuation.body().split(",", -1)) {
                 String variable = rawVariable.trim();
-                if (!expandedVariables.add(variable)) throw new IllegalArgumentException("Repeated query expansion variable: " + variable);
+                if (!expandedVariables.add(variable)) {
+                    recordMigrationChange("duplicate_query_variable_omitted", "Repeated query expansion variable: " + variable);
+                    continue;
+                }
                 if (!variable.matches("[A-Za-z0-9_.%-]+(?:\\[[A-Za-z0-9_.%-]*\\])*") || path.contains("{" + variable + "}")) {
                     throw new IllegalArgumentException("Unsupported query template variable: " + variable);
                 }
@@ -1367,6 +1389,7 @@ public class MigrationExecution {
         String providerName;
         String documentationUri;
         List<String> visibleOn;
+        String resolutionError;
     }
 
     private static JsonObject geographicService(ResolvedDistribution rd, String type) {
@@ -1390,8 +1413,15 @@ public class MigrationExecution {
         List<ResolvedDistribution> out = new ArrayList<>();
         for (LinkedEntity le : safe(dataProduct.getDistribution())) {
             Distribution distribution = resolve(le, Distribution.class);
-            if (distribution == null) continue;
-
+            if (distribution == null) {
+                ResolvedDistribution missing = new ResolvedDistribution();
+                missing.distribution = new Distribution();
+                if (le != null) missing.distribution.setInstanceId(le.getInstanceId());
+                missing.resolutionError = "Source distribution could not be resolved";
+                out.add(missing);
+                continue;
+            }
+            try {
             ResolvedDistribution rd = new ResolvedDistribution();
             rd.distribution = distribution;
 
@@ -1427,6 +1457,12 @@ public class MigrationExecution {
             rd.visibleOn = visibleOn(rd.mappings, rd.operation == null ? null : rd.operation.getReturns(), null);
             recordOperationAudit(rd.operation, rd.mappings);
             out.add(rd);
+            } catch (IllegalArgumentException e) {
+                ResolvedDistribution failed = new ResolvedDistribution();
+                failed.distribution = distribution;
+                failed.resolutionError = e.getMessage();
+                out.add(failed);
+            }
         }
         return out;
     }
@@ -1597,6 +1633,9 @@ public class MigrationExecution {
             JsonArray distributions = new JsonArray();
             for (ResolvedDistribution rd : resolvedDistributions) {
                 Distribution distribution = rd.distribution;
+                try {
+                if (rd.resolutionError != null) throw new IllegalArgumentException(rd.resolutionError);
+                if (distribution.getType() == null) throw new IllegalArgumentException("Source distribution type is missing");
                 DynamicDatasetExport.Distribution dd = new DynamicDatasetExport.Distribution();
                 dd.setByteSize(parseLong(str(distribution.getByteSize())));
                 dd.setDescription(first(distribution.getDescription()));
@@ -1677,6 +1716,9 @@ public class MigrationExecution {
                     dd.setWebService(webService1);
                 }
                 distributions.add(gson.toJsonTree(dd));
+                } catch (IllegalArgumentException e) {
+                    distributions.add(placeholderDistribution(first(distribution.getTitle()), first(distribution.getDescription()), distribution.getInstanceId(), e.getMessage()));
+                }
             }
 
             dynamicDatasetExport.setMetadata(metadata);
@@ -1719,6 +1761,9 @@ public class MigrationExecution {
             JsonArray distributions = new JsonArray();
             for (ResolvedDistribution rd : resolvedDistributions) {
                 Distribution distribution = rd.distribution;
+                try {
+                if (rd.resolutionError != null) throw new IllegalArgumentException(rd.resolutionError);
+                if (distribution.getType() == null) throw new IllegalArgumentException("Source distribution type is missing");
                 HTTPDatasetExport.Distribution dd = new HTTPDatasetExport.Distribution();
                 dd.setByteSize(parseLong(str(distribution.getByteSize())));
                 dd.setDescription(first(distribution.getDescription()));
@@ -1792,6 +1837,9 @@ public class MigrationExecution {
                     dd.setWebService(webService1);
                 }
                 distributions.add(gson.toJsonTree(dd));
+                } catch (IllegalArgumentException e) {
+                    distributions.add(placeholderDistribution(first(distribution.getTitle()), first(distribution.getDescription()), distribution.getInstanceId(), e.getMessage()));
+                }
             }
 
             httpDatasetExport.setMetadata(metadata);
@@ -2254,7 +2302,11 @@ public class MigrationExecution {
             item = gson.toJsonTree(wfsDatasetExport).getAsJsonObject();
         }
 
-        normalizeDraftParameters(item);
+        normalizeDraftParameters(item, true);
+        if (!item.has("metadata") || !item.getAsJsonObject("metadata").has("distributions") ||
+                item.getAsJsonObject("metadata").getAsJsonArray("distributions").isEmpty()) {
+            throw new IllegalArgumentException("No usable distributions remain for dataset");
+        }
         return item;
     }
 
